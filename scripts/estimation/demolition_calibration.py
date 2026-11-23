@@ -47,9 +47,9 @@ from demolition_stock import CATEGORIES, NONRES_CATEGORY, RES_CATEGORIES, stock_
 
 CONFIG_PATH = os.path.join(misc.configs_dir(), "demolition_model.yaml")
 
-# Connection string is read at run time; never write credentials in this file
-SQL_YAML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
-                        "forecast_data_input", "config", "sql.yaml")
+# Connection string is read at run time from the database credentials file outside every
+# repo (SEMCOG_DB_CREDENTIALS); never write credentials in this file
+SQL_YAML = os.environ.get("SEMCOG_DB_CREDENTIALS", "/home/da/RDF2055/credentials/db_credentials.yaml")
 
 RES_TYPES = [81, 82, 83]
 LARGE_AREAS = [3, 5, 93, 99, 115, 125, 147, 161]

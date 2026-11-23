@@ -23,7 +23,8 @@ import sys
 import pandas as pd
 import psycopg2
 
-SQL_CONFIG = "/mnt/D/projects/forecast_data_input/config/sql.yaml"
+# database credentials file outside every repo; in Docker set SEMCOG_DB_CREDENTIALS to its mount
+SQL_CONFIG = os.environ.get("SEMCOG_DB_CREDENTIALS", "/home/da/RDF2055/credentials/db_credentials.yaml")
 # where output_indicators reads it from (input_paths.PARCEL_TO_LEGIS_CSV)
 OUT = ("/mnt/hgfs/urbansim/RDF2055/model_inputs/base_tables/"
        "parcel_to_legis_rdf2055.csv")
