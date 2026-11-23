@@ -41,6 +41,10 @@ BASE_HDF = _p(
     f"{_LOCAL}/main_110926.h5",
     "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_110926.h5",
 )
+# Test base HDF: SEMCOG_BASE_HDF replaces BASE_HDF. It must exist; there is no
+# fallback to the default, so a test never runs on the wrong base year silently.
+if os.environ.get("SEMCOG_BASE_HDF"):
+    BASE_HDF = str(Path(os.environ["SEMCOG_BASE_HDF"]).resolve(strict=True))
 
 # RDF2055 estimation
 HLCM_MODEL_DIR = _p(
