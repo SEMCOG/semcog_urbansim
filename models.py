@@ -555,6 +555,13 @@ def init_taz_hlcm_trend_by_year():
             hh_df = hh.to_frame([val, 'tract_id'])
             cnt = hh_df.loc[hh_df[val] == 1, 'tract_id'].value_counts()
             result["tract_hh_type_ratio_%s" % val] = (cnt / total_hh).fillna(0).clip(0, 1)
+    # household size classes per tract (lcm_utils size match: which placed household gets
+    # which picked slot, models.hlcm.calibration.size_match)
+    sz = hh.to_frame(['persons', 'tract_id', 'large_area_id'])
+    sz['size_class'] = lcm_utils.size_class(sz.persons)
+    for c in lcm_utils.SIZE_CLASSES:
+        cnt = sz.loc[sz.size_class == c, 'tract_id'].value_counts()
+        result["tract_size_ratio_%s" % c] = (cnt / total_hh).fillna(0).clip(0, 1)
     # base-year households per tract, the denominator of every ratio above: the
     # calibrator needs it to tell a thin cell from a drifting one
     result["tract_hh_total"] = total_hh
@@ -566,6 +573,9 @@ def init_taz_hlcm_trend_by_year():
         mask = pd.Series(np.logical_and.reduce([hh_df[t] == 1 for t in hh_types]), index=hh_df.index)
         for la, v in mask.groupby(hh_df['large_area_id']).mean().items():
             la_share[(int(la), "tract_hh_type_ratio_%s" % "_".join(hh_types))] = float(v)
+    for c in lcm_utils.SIZE_CLASSES:
+        for la, v in (sz.size_class == c).groupby(sz.large_area_id).mean().items():
+            la_share[(int(la), "tract_size_ratio_%s" % c)] = float(v)
     orca.add_injectable('hlcm_la_segment_base_shares', pd.Series(la_share, dtype='float64'))
     # Combine into DataFrame with TAZ as index
     tract_hh_type_base_ratios = pd.DataFrame(result).fillna(0)

@@ -43,12 +43,25 @@ models:
             # the HLCM model folder of the run. hlcm_city_factors.csv = iteration 3 for
             # models_26Nov09 (fitted on 2031-2045, 2010-25 trend; run5175, 2026-11-16).
             city_factors: hlcm_city_factors.csv
+            # fade of the city factors after start_year: factor ** exp(-(year - start_year)
+            # / years), so a city's recent trend weakens over time; years 0 = off
+            city_factor_fade:
+                start_year: 2030
+                years: 0
             # tract pattern prior (lcm_utils._hlcm_pattern_prior): the calibrator target x
             # clip(tract base share / large-area base share of the segment, 0.5, 2) ** beta;
             # keeps the base-year differences between tracts. run5175: on, beta 1.0.
             pattern_prior:
                 enabled: true
                 beta: 1.0
+            # household size match (lcm_utils._hlcm_size_match): which placed household
+            # gets which picked slot, so large households go more often to tracts where
+            # they were common in the base year; tract and city counts do not change
+            size_match:
+                enabled: false
+                beta: 1.0
+                clip: [0.5, 2.0]
+                shrink_k: 5
 
     elcm: 
         model_type: location_choice

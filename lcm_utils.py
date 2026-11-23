@@ -971,6 +971,76 @@ def _hlcm_calibration_regressor(y_train, tract_ids):
 _CITY_FACTORS = {}
 
 
+SIZE_CLASSES = ("1", "2", "3_4", "5p")
+
+
+def size_class(persons):
+    """Household size class (SIZE_CLASSES) of each persons value."""
+    p = np.asarray(persons)
+    return np.select([p <= 1, p == 2, p <= 4], ["1", "2", "3_4"], "5p")
+
+
+def _hlcm_size_match(cfg, persons, slot_tracts, la_id, seed):
+    """Which picked slot each placed household gets (models.hlcm.calibration.size_match).
+
+    The HLCM scores slots by building features only, so all households of a segment score
+    the same and the step pairs households with picked slots in table order: household size
+    plays no part. Here each size class (rarest first) draws its slots from the free ones
+    with weight clip(tract base share of the class / large-area base share, clip) ** beta,
+    shrunk toward 1 by n/(n+shrink_k) base-year households of the class in the tract. The
+    picked slots stay the same, so tract and city household counts do not change; only the
+    tract size mix does. Returns the slot position per household, or None when off."""
+    if not (cfg or {}).get('enabled', False):
+        return None
+    beta = float(cfg.get('beta', 1.0))
+    if beta <= 0:
+        raise ValueError('size_match.beta must be > 0, got %r' % beta)
+    lo, hi = cfg.get('clip', (0.5, 2.0))
+    k = float(cfg.get('shrink_k', 5))
+    base = orca.get_table('tract_hh_type_base_ratios').to_frame()
+    la_share = orca.get_injectable('hlcm_la_segment_base_shares')
+    cls = size_class(persons)
+    n = len(cls)
+    if len(slot_tracts) != n:
+        raise ValueError('size_match: %d households, %d slots' % (n, len(slot_tracts)))
+    rng = np.random.default_rng(seed)
+    free = np.ones(n, dtype=bool)
+    out = np.empty(n, dtype=np.int64)
+    classes = sorted(SIZE_CLASSES, key=lambda c: (cls == c).sum())
+    for c in classes:
+        idx = np.flatnonzero(cls == c)
+        if len(idx) == 0:
+            continue
+        var = 'tract_size_ratio_%s' % c
+        s = float(la_share.get((int(la_id), var), 0.0))
+        if var not in base.columns or s <= 0:
+            raise ValueError('size_match: no base share %s for large area %s; the base-year '
+                             'targets predate the size match' % (var, la_id))
+        r = base[var].reindex(slot_tracts).fillna(s).to_numpy() / s
+        mass = (base[var] * base['tract_hh_total']).reindex(slot_tracts).fillna(0).to_numpy()
+        r = 1.0 + (r - 1.0) * mass / (mass + k)
+        w = np.clip(r, lo, hi) ** beta
+        cand = np.flatnonzero(free)
+        take = rng.choice(cand, size=len(idx), replace=False, p=w[cand] / w[cand].sum())
+        out[idx] = take
+        free[take] = False
+    return out
+
+
+def _city_factor_fade_exponent(cfg, year):
+    """Exponent on the city factors (models.hlcm.calibration.city_factor_fade):
+    exp(-(year - start_year) / years) after start_year, else 1. The factors hold a city's
+    recent trend relative to its large area; the fade lets that trend weaken over time, so
+    a recent decline does not go on at the same rate for 30 years. years 0 or no setting = off."""
+    years = float((cfg or {}).get('years', 0) or 0)
+    if years < 0:
+        raise ValueError('city_factor_fade.years must be >= 0, got %r' % years)
+    if years == 0:
+        return 1.0
+    start = int(cfg['start_year'])
+    return float(np.exp(-max(0, int(year) - start) / years))
+
+
 def _hlcm_city_factors(calibration):
     """Per-city HLCM slot weight (city_id -> factor) from models.hlcm.calibration.city_factors
     in model_structure.yaml: a csv in the configs folder (city_id, factor; optional column
@@ -1344,6 +1414,8 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
         if city_factors is not None:
             bld_city = alts.to_frame(['city_id'])['city_id'].reindex(predict_X_df.index)
             city_arr = bld_city.map(city_factors).fillna(1.0).to_numpy()
+            city_arr = city_arr ** _city_factor_fade_exponent(
+                calibration.get('city_factor_fade'), orca.get_injectable('year'))
             tract_segment_adj_arr = tract_segment_adj_arr * city_arr
 
         # Apply individual weight components
@@ -1393,6 +1465,23 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
                 pred_weighted, n, placement, seed=_seed,
                 log_scores=logit_weighted)
         picked_bid = predict_X_df.iloc[picked_idx].index
+
+        # household size: which household gets which picked slot (counts unchanged)
+        size_cfg = calibration.get('size_match')
+        if (size_cfg or {}).get('enabled', False):
+            persons = choosers.to_frame(['persons']).persons.reindex(final_choosers_df.index)
+            slot_tracts = alts.to_frame(['tract_id'])['tract_id'].reindex(picked_bid).to_numpy()
+            order = _hlcm_size_match(size_cfg, persons.to_numpy(), slot_tracts, la_id, _seed + 1)
+            picked_bid = picked_bid[order]
+            cls = size_class(persons.to_numpy())
+            base = orca.get_table('tract_hh_type_base_ratios').to_frame()
+            big = cls == '5p'
+            r5 = base['tract_size_ratio_5p'].reindex(slot_tracts[order]).to_numpy()
+            print('[SizeMatch] %s: beta %s | %d households, 5+ persons %d | mean tract 5+ share '
+                  'of the 5+ households %.3f vs all %.3f'
+                  % (model_name, size_cfg.get('beta', 1.0), len(cls), int(big.sum()),
+                     float(np.nanmean(r5[big])) if big.any() else float('nan'),
+                     float(np.nanmean(r5))), flush=True)
 
         # update building_id
         choosers_df.loc[final_choosers_df.index, 'building_id'] = picked_bid.values.astype(
