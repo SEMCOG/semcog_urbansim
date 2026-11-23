@@ -53,10 +53,10 @@ if RANDOM_SEED is None:
     RANDOM_SEED = int(_np.random.SeedSequence().entropy & 0xFFFFFFFF)
 orca.add_injectable('random_seed', RANDOM_SEED)
 print('using random_seed', RANDOM_SEED)
-# Checkpoint config
-# run starting from last checkpoint year
-orca.add_injectable('use_checkpoint', False)
-orca.add_injectable('runnum_to_resume', 'run1365.h5')
+# Checkpoint config: SEMCOG_RESUME=<run h5 name in the runs dir> resumes from its last
+# finished year. To stop a run before its next year: touch <run h5 without .h5>.STOP
+orca.add_injectable('use_checkpoint', bool(os.environ.get('SEMCOG_RESUME')))
+orca.add_injectable('runnum_to_resume', os.environ.get('SEMCOG_RESUME', 'run1365.h5'))
 # run_config.yaml and copies of key model configs in run folder
 utils.write_run_metadata(
     data_out,
@@ -107,113 +107,117 @@ orca.run([
 ])
 
 # main iteration
-orca.run(
-    [
-        "clear_iteration_cache",  # drop last year's memoized derived cols
-        "build_networks",
-        "neighborhood_vars",
-        "update_taz_hlcm_trend",
-        "log_memory",  # after networks + accessibility
-        "cache_hh_seeds", # only run on first year
-        "scheduled_demolition_events",
-        "scored_demolition_events",
-        "scheduled_development_events",
-        "refiner",
-        "deliver_phased_units",  # next phase of unfinished developer projects
-        "households_transition",
-        "workers_adjustment_model",
-        "households_relocation",
-        "jobs_transition",
-        # "jobs_relocation",
-        "log_memory",  # after transition/relocation
-        "feasibility",
-        "residential_developer",
-        "non_residential_developer",
-        "update_sp_filter",
-        "log_memory",  # after developer
-    ]
-    + orca.get_injectable("repm_step_names")
-    + ["real_estate_adjustment"]
-    # + ["refine_housing_units"]
-    # + ["mcd_hu_sampling"]
-    + ["log_memory"]  # after REPM + housing-unit refine
-    + orca.get_injectable("hlcm_step_names")
-    + orca.get_injectable("elcm_step_names")
-    + [
-        # "elcm_home_based", # disable elcm_home_based due the the new NN based elcm
-        "log_memory",  # after HLCM + ELCM
-        "jobs_scaling_model",
-        "seed_new_gq_buildings",  # must run immediately before gq_pop_scaling_model
-        "gq_pop_scaling_model",
-        # "travel_model", #Fixme: on hold
-    ],
-    iter_vars=list(range(run_start + 1, final_year + 1)),
-    data_out=data_out,
-    out_base_tables=[
-        "jobs",
-        "base_job_space",
-        "employment_sectors",
-        "annual_relocation_rates_for_jobs",
-        "households",
-        "persons",
-        "annual_relocation_rates_for_households",
-        "buildings",
-        "parcels",
-        "zones",
-        "semmcds",
-        "counties",
-        "target_res_vacancies_mcd",
-        "target_nonres_vacancies_mcd",
-        "building_sqft_per_job",
-        "annual_employment_control_totals",
-        "travel_data",
-        "zoning",
-        "large_areas",
-        "building_types",
-        "land_use_types",
-        "employed_workers_rate",
-        "transit_stops",
-        "crime_rates",
-        "schools",
-        "points_of_interest_by_category",
-        "group_quarters",
-        "group_quarters_households",
-        "group_quarters_control_totals",
-        "annual_household_control_totals",
-        "events_addition",
-        "events_deletion",
-        "refiner_events",
-    ]
-    # snapshot whichever HH-population target table is present (remi_pop_total
-    # only exists in scenario runs)
-    + [t for t in ("remi_hh_pop", "remi_pop_total") if orca.is_table(t)],
-    out_run_tables=[
-        "buildings",
-        "jobs",
-        "base_job_space",
-        "parcels",
-        "households",
-        "persons",
-        "group_quarters",
-        "dropped_buildings",
-    ],
-    out_interval=1,
-    compress=True,
-)
+try:
+    orca.run(
+        [
+            "check_stop_file",  # stop before this year when <run>.STOP exists
+            "clear_iteration_cache",  # drop last year's memoized derived cols
+            "build_networks",
+            "neighborhood_vars",
+            "update_taz_hlcm_trend",
+            "log_memory",  # after networks + accessibility
+            "cache_hh_seeds", # only run on first year
+            "scheduled_demolition_events",
+            "scored_demolition_events",
+            "scheduled_development_events",
+            "refiner",
+            "deliver_phased_units",  # next phase of unfinished developer projects
+            "households_transition",
+            "workers_adjustment_model",
+            "households_relocation",
+            "jobs_transition",
+            # "jobs_relocation",
+            "log_memory",  # after transition/relocation
+            "feasibility",
+            "residential_developer",
+            "non_residential_developer",
+            "update_sp_filter",
+            "log_memory",  # after developer
+        ]
+        + orca.get_injectable("repm_step_names")
+        + ["real_estate_adjustment"]
+        # + ["refine_housing_units"]
+        # + ["mcd_hu_sampling"]
+        + ["log_memory"]  # after REPM + housing-unit refine
+        + orca.get_injectable("hlcm_step_names")
+        + orca.get_injectable("elcm_step_names")
+        + [
+            # "elcm_home_based", # disable elcm_home_based due the the new NN based elcm
+            "log_memory",  # after HLCM + ELCM
+            "jobs_scaling_model",
+            "seed_new_gq_buildings",  # must run immediately before gq_pop_scaling_model
+            "gq_pop_scaling_model",
+            # "travel_model", #Fixme: on hold
+        ],
+        iter_vars=list(range(run_start + 1, final_year + 1)),
+        data_out=data_out,
+        out_base_tables=[
+            "jobs",
+            "base_job_space",
+            "employment_sectors",
+            "annual_relocation_rates_for_jobs",
+            "households",
+            "persons",
+            "annual_relocation_rates_for_households",
+            "buildings",
+            "parcels",
+            "zones",
+            "semmcds",
+            "counties",
+            "target_res_vacancies_mcd",
+            "target_nonres_vacancies_mcd",
+            "building_sqft_per_job",
+            "annual_employment_control_totals",
+            "travel_data",
+            "zoning",
+            "large_areas",
+            "building_types",
+            "land_use_types",
+            "employed_workers_rate",
+            "transit_stops",
+            "crime_rates",
+            "schools",
+            "points_of_interest_by_category",
+            "group_quarters",
+            "group_quarters_households",
+            "group_quarters_control_totals",
+            "annual_household_control_totals",
+            "events_addition",
+            "events_deletion",
+            "refiner_events",
+        ]
+        # snapshot whichever HH-population target table is present (remi_pop_total
+        # only exists in scenario runs)
+        + [t for t in ("remi_hh_pop", "remi_pop_total") if orca.is_table(t)],
+        out_run_tables=[
+            "buildings",
+            "jobs",
+            "base_job_space",
+            "parcels",
+            "households",
+            "persons",
+            "group_quarters",
+            "dropped_buildings",
+        ],
+        out_interval=1,
+        compress=True,
+    )
 
-# if use checkpoint to resume run, add result from previous year back
-if orca.get_injectable('use_checkpoint'):
-    store_la = pd.HDFStore(data_out, mode="a")
-    run_path = utils.get_runs_dir()
-    hdf_path = os.path.join(run_path, orca.get_injectable('runnum_to_resume'))
-    old_result = pd.HDFStore(hdf_path, "r")
-    for k in old_result:
-        if '/base/' in k or k in store_la.keys():
-            continue
-        print('adding %s to output hdf from checkpoint...' % k)
-        store_la[k] = old_result[k]
-    old_result.close()
-    store_la.close()
+
+finally:
+    # resumed run: add the earlier years from the checkpoint (also when the run stops, so
+    # it can resume again from this h5). /base/ comes from the checkpoint too: this run
+    # wrote it from the checkpoint-year tables
+    if orca.get_injectable('use_checkpoint'):
+        run_path = utils.get_runs_dir()
+        hdf_path = os.path.join(run_path, orca.get_injectable('runnum_to_resume'))
+        with pd.HDFStore(data_out, mode="a") as store_la, pd.HDFStore(hdf_path, "r") as old_result:
+            have = set(store_la.keys())
+            for k in old_result.keys():
+                if k in have and not k.startswith('/base/'):
+                    continue
+                print('adding %s to output hdf from checkpoint...' % k)
+                store_la[k] = old_result[k]
 
 # load late because of introduce of new vars
 import output_indicators

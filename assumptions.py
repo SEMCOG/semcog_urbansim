@@ -7,6 +7,7 @@ import numpy as np
 import orca
 import verify_data_structure
 import checkpoint_targets
+import resume_state
 import utils
 import input_paths
 
@@ -256,6 +257,15 @@ def update_store_from_checkpoint(store, checkpoint):
     else:
         print("WARNING: checkpoint has no remi_base_la_prices; real_estate_adjustment will "
               "re-anchor prices to the resume year (about 4% lower by 2035)")
+    # TAZ trend history and developer city momentum (resume_state.py); a checkpoint written
+    # before them resumes as before (both rebuilt from the checkpoint year)
+    state = resume_state.read(checkpoint)
+    orca.add_injectable('checkpoint_resume_state', state)
+    if state:
+        print("Loaded run state from checkpoint: " + ", ".join(sorted(state)))
+    else:
+        print("WARNING: checkpoint has no /%s; the TAZ trend and the developer city momentum "
+              "start again from the checkpoint year" % resume_state.GROUP)
     orca.add_injectable('checkpoint_year', year)
     for k in checkpoint.keys():
         if "/%s/" % year not in k:

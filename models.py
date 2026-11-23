@@ -21,6 +21,7 @@ from forecast_estimation.utils import load_taz_vars_from_orca
 
 import assumptions
 import checkpoint_targets
+import resume_state
 import demolition_stock
 import phasing
 import res_capacity
@@ -195,6 +196,16 @@ def _orca_cache_footprint():
         return n, b / 1024 ** 3
     except Exception:
         return 0, 0.0
+
+
+@orca.step()
+def check_stop_file(year):
+    """First step of each year: stop before this year when <run h5 without .h5>.STOP exists
+    (resume_state.check_stop); the run can then resume from the year before (SEMCOG_RESUME)."""
+    msg = resume_state.check_stop(year)
+    if msg:
+        utils.run_log(msg)
+        raise SystemExit(msg)
 
 
 @orca.step()
@@ -495,6 +506,14 @@ def init_taz_hlcm_trend_by_year():
     df_cur = load_taz_vars_from_orca()
     taz_sim_trend_by_year[str(orca.get_injectable("base_year"))] = df_cur
     print('Finishing loading TAZ vars from orca...')
+    # a resumed run holds the checkpoint year in memory: take the base year and the
+    # simulated years from the checkpoint (resume_state.py), and keep them in this run's h5
+    saved = resume_state.taz_trend_years()
+    if saved:
+        taz_sim_trend_by_year.update(saved)
+        print('TAZ trend years from the checkpoint:', sorted(saved))
+    for yr in sorted(saved) or [str(orca.get_injectable("base_year"))]:
+        resume_state.save_taz_trend(yr, taz_sim_trend_by_year[yr])
 
     # add to injectable
     orca.add_injectable('taz_sim_trend_by_year', taz_sim_trend_by_year)
@@ -675,6 +694,7 @@ def update_taz_hlcm_trend(year, households, buildings):
 
     # update taz_sim_trend_by_year
     taz_sim_trend_by_year[str(year)] = df_cur
+    resume_state.save_taz_trend(year, df_cur)
     orca.add_injectable('taz_sim_trend_by_year', taz_sim_trend_by_year)
 
     # load building_id to zone_id mapping
@@ -4201,10 +4221,16 @@ def city_excess_momentum(year, snapshot, city_to_la, fade):
     area's change per year, so it sums to 0 in each large area. Later years
     return excess * fade ** (year - (first year - 1)); the simulated households
     never renew it, so a city's own simulated growth cannot feed its demand.
-    A run resumed from a checkpoint sets it from the checkpoint snapshot.
+    A resumed run reads the first run's state from the checkpoint (resume_state.py); a
+    checkpoint without it sets the state from the checkpoint snapshot.
     """
     state = (orca.get_injectable("city_excess_momentum")
              if orca.is_injectable("city_excess_momentum") else None)
+    if state is None:
+        state = resume_state.momentum()  # a resumed run continues the first run's
+        if state is not None:
+            orca.add_injectable("city_excess_momentum", state)
+            resume_state.save_momentum(state)
     if state is None:
         hh_2020 = pd.read_csv(
             os.path.join(misc.configs_dir(), "households_by_city_2020.csv"), index_col="city_id"
@@ -4216,6 +4242,7 @@ def city_excess_momentum(year, snapshot, city_to_la, fade):
         excess = (snapshot - hh_2020) / span - share * la.map(la_change)
         state = (year - 1, excess.fillna(0.0))
         orca.add_injectable("city_excess_momentum", state)
+        resume_state.save_momentum(state)
     origin, excess = state
     return excess.reindex(snapshot.index, fill_value=0.0) * fade ** (year - origin)
 
