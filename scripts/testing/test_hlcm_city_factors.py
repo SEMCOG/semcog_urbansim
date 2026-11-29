@@ -71,3 +71,24 @@ def test_city_factor_in_log_scores_moves_stratified_counts():
     city = np.where(tracts == 1, np.log(2.0), 0.0)  # city A factor 2
     tilt, _ = _hlcm_stratified_counts(tracts, ls + city, pd.Series({1: 1.0, 2: 1.0}), 20)
     assert base[1] == 10 and tilt[1] > base[1]
+
+
+def test_yearly_columns_pick_latest_year_not_after(tmp_path):
+    pd.DataFrame({"city_id": [4130, 4005], "factor": [0.9, 1.2], "hlcm_model": "models_A",
+                  "f2026": [0.9, 1.2], "f2031": [0.5, 2.0], "f2040": [1.0, 1.0]}).to_csv(
+        tmp_path / "hlcm_city_factors.csv", index=False)
+    cfg = {"city_factors": "hlcm_city_factors.csv"}
+    assert lcm_utils._hlcm_city_factors(cfg).to_dict() == {4130: 0.9, 4005: 1.2}         # no year: factor
+    assert lcm_utils._hlcm_city_factors(cfg, 2026).name == "f2026"
+    assert lcm_utils._hlcm_city_factors(cfg, 2030).name == "f2026"
+    assert lcm_utils._hlcm_city_factors(cfg, 2031).to_dict() == {4130: 0.5, 4005: 2.0}
+    assert lcm_utils._hlcm_city_factors(cfg, 2039).name == "f2031"
+    assert lcm_utils._hlcm_city_factors(cfg, 2055).name == "f2040"
+    assert lcm_utils._hlcm_city_factors(cfg, 2020).name == "f2026"                          # before the first
+
+
+def test_without_yearly_columns_year_is_ignored(tmp_path):
+    _write(tmp_path)
+    f = lcm_utils._hlcm_city_factors({"city_factors": "hlcm_city_factors.csv"}, 2040)
+    assert f.to_dict() == {4130: 0.9, 4005: 1.2}
+

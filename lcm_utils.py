@@ -1041,11 +1041,19 @@ def _city_factor_fade_exponent(cfg, year):
     return float(np.exp(-max(0, int(year) - start) / years))
 
 
-def _hlcm_city_factors(calibration):
+def _city_factor_year_columns(df):
+    """Yearly factor columns f<year> of a city factor table, sorted by year."""
+    return sorted((int(c[1:]), c) for c in df.columns if len(c) == 5 and c[0] == 'f' and c[1:].isdigit())
+
+
+def _hlcm_city_factors(calibration, year=None):
     """Per-city HLCM slot weight (city_id -> factor) from models.hlcm.calibration.city_factors
     in model_structure.yaml: a csv in the configs folder (city_id, factor; optional column
     hlcm_model = the HLCM model folder the factors were calibrated for). Empty or missing
     setting: no factors (None). A named file that does not exist stops the run.
+    Optional yearly columns f<year> (e.g. f2026..f2055): with a year, the column of the latest
+    year <= year is used (the first column before its year); then city_factor_fade must be off,
+    because the yearly factors already hold the change over time.
     Acts like a calibrated city constant: it scales the chance that a vacant unit in the
     city is chosen, and leaves the model's coefficients alone. Made by
     scripts/estimation/make_city_factors.py."""
@@ -1062,20 +1070,31 @@ def _hlcm_city_factors(calibration):
                                     'not found' % path)
         df = pd.read_csv(path, index_col='city_id')
         f = df['factor']
+        ycols = _city_factor_year_columns(df)
         model = (str(df['hlcm_model'].dropna().iloc[0])
                  if 'hlcm_model' in df.columns and df['hlcm_model'].notna().any() else None)
         current = (os.path.basename(os.path.normpath(orca.get_injectable('hlcm_model_path')))
                    if orca.is_injectable('hlcm_model_path') else None)
         print('[city factors] %s: %d cities, min %.3f median %.3f max %.3f; calibrated for '
               'HLCM %s' % (path, len(f), f.min(), f.median(), f.max(), model), flush=True)
+        if ycols:
+            print('[city factors] yearly columns %s-%s' % (ycols[0][1], ycols[-1][1]), flush=True)
         utils.run_log('HLCM city factors: %s (%d cities, calibrated for HLCM %s; run HLCM %s)'
                       % (path, len(f), model, current))
         if model != current:
             print('[city factors] WARNING: factors calibrated for HLCM %s, this run uses %s; '
                   'recalibrate (scripts/estimation/make_city_factors.py) or clear the setting'
                   % (model, current), flush=True)
-        _CITY_FACTORS[path] = f
-    return _CITY_FACTORS[path]
+        _CITY_FACTORS[path] = df
+    df = _CITY_FACTORS[path]
+    ycols = _city_factor_year_columns(df)
+    if not ycols or year is None:
+        return df['factor']
+    col = ycols[0][1]
+    for y, c in ycols:
+        if y <= int(year):
+            col = c
+    return df[col]
 
 
 def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_calibration_config=None):
@@ -1410,12 +1429,18 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
 
         # city factors (net-change calibration), multiplied into the same slot weight
         city_arr = np.ones(len(predict_X_df))
-        city_factors = _hlcm_city_factors(calibration)
+        _yr_cf = orca.get_injectable('year') if orca.is_injectable('year') else None
+        city_factors = _hlcm_city_factors(calibration, _yr_cf)
         if city_factors is not None:
             bld_city = alts.to_frame(['city_id'])['city_id'].reindex(predict_X_df.index)
             city_arr = bld_city.map(city_factors).fillna(1.0).to_numpy()
-            city_arr = city_arr ** _city_factor_fade_exponent(
-                calibration.get('city_factor_fade'), orca.get_injectable('year'))
+            fade = _city_factor_fade_exponent(calibration.get('city_factor_fade'), _yr_cf)
+            if city_factors.name != 'factor':
+                if fade != 1.0 or float((calibration.get('city_factor_fade') or {}).get('years', 0) or 0) > 0:
+                    raise ValueError('yearly city factors (%s) and city_factor_fade cannot both be on'
+                                     % city_factors.name)
+                print('[city factors] %s: year %s uses %s' % (model_name, _yr_cf, city_factors.name), flush=True)
+            city_arr = city_arr ** fade
             tract_segment_adj_arr = tract_segment_adj_arr * city_arr
 
         # Apply individual weight components
