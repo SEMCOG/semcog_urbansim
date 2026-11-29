@@ -112,6 +112,24 @@ def excess_vacancy_targets(vacant_by_type, units, households, target_vacancy, sh
     return split.mul(excess, axis=0)
 
 
+def residential_history(stock_rates):
+    """Residential units demolished per year 2021-2024 (volume_2021_2024) by city_id."""
+    r = stock_rates[stock_rates["category"].isin(list(RES_CATEGORIES))]
+    return r.groupby("city_id")["volume_2021_2024"].sum()
+
+
+def cap_excess(excess, history, multiple, min_units):
+    """Cap each city's excess-vacancy targets (by type) at multiple x max(history, min_units)
+    units a year, scaling its types in proportion. Cities without a history record get the
+    min_units cap. Returns (capped targets, cap by city, history-missing flag by city)."""
+    hist = history.reindex(excess.index)
+    missing = hist.isna()
+    cap = multiple * np.maximum(hist.fillna(0.0), min_units)
+    total = excess.sum(axis=1)
+    scale = (cap / total).where(total > cap, 1.0)
+    return excess.mul(scale, axis=0), cap, missing
+
+
 def floor_cap(vacant, units, floor):
     """Units that can be removed while vacancy stays at or above the floor.
 

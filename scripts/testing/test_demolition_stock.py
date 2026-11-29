@@ -162,3 +162,33 @@ def test_excess_vacancy_targets_share_of_units_above_target():
     assert t.loc[1, "type81units"] == pytest.approx(3.0)
     assert t.loc[1, "type83units"] == pytest.approx(2.0)
     assert t.loc[2].sum() == 0                # below target: nothing
+
+
+def test_residential_history_sums_housing_types_only():
+    sr = pd.DataFrame({"city_id": [1, 1, 1, 1, 2],
+                       "category": ["type81units", "type82units", "type83units", "typenonsqft", "type81units"],
+                       "volume_2021_2024": [3.0, 0.5, 1.5, 900.0, 0.0]})
+    h = ds.residential_history(sr)
+    assert h.loc[1] == pytest.approx(5.0) and h.loc[2] == 0
+
+
+def test_cap_excess_limits_excess_part_by_city():
+    excess = pd.DataFrame({"type81units": [30.0, 4.0, 8.0], "type82units": [0.0, 0.0, 0.0],
+                           "type83units": [10.0, 0.0, 4.0]}, index=[1, 2, 3])
+    hist = pd.Series({1: 5.0, 2: 0.0})                 # city 3 has no history record
+    capped, cap, missing = ds.cap_excess(excess, hist, 2.0, 5.0)
+    assert cap.loc[1] == 10 and cap.loc[2] == 10 and cap.loc[3] == 10   # 2 x max(history, 5)
+    assert capped.loc[1].sum() == pytest.approx(10.0)
+    assert capped.loc[1, "type81units"] == pytest.approx(7.5)            # split kept 30/10
+    assert capped.loc[2].sum() == pytest.approx(4.0)                     # below the cap: unchanged
+    assert capped.loc[3].sum() == pytest.approx(10.0)
+    assert list(missing) == [False, False, True]
+
+
+def test_excess_margin_moves_threshold():
+    units, hh = pd.Series({1: 1000}), pd.Series({1: 900})               # vacancy 10%
+    vbt = pd.DataFrame({"type81units": [100], "type82units": [0], "type83units": [0]}, index=[1])
+    base = ds.excess_vacancy_targets(vbt, units, hh, pd.Series({1: 0.05}), 0.2)
+    band = ds.excess_vacancy_targets(vbt, units, hh, pd.Series({1: 0.05}) + 0.03, 0.2)
+    assert base.loc[1].sum() == pytest.approx(10.0)                      # 0.2 x (100 - 50)
+    assert band.loc[1].sum() == pytest.approx(4.0)                       # 0.2 x (100 - 80)

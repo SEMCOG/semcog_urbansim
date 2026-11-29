@@ -3337,14 +3337,37 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
                 _res_b = b_stock[(b_stock.residential_units > 0) & ~la_b.isin(sp["detroit_la_ids"])]
                 _units = _res_b.groupby("city_id")["residential_units"].sum()
                 _hh = _res_b.groupby("city_id")["households"].sum()
-                _tv = target_res_vacancies_mcd.to_frame()[str(year)]
+                # band: the excess is counted above target + excess_margin (default 0)
+                _margin = float(_vr.get("excess_margin", 0) or 0)
+                _tv = target_res_vacancies_mcd.to_frame()[str(year)] + _margin
                 _et = demolition_stock.excess_vacancy_targets(
                     demolition_stock.vacancy_targets(b_stock, la_b, sp, 1.0), _units, _hh, _tv,
                     float(_vr["excess_share"]) * rate_mult)
                 _et = _et.reindex(index=demolition_rates.index, columns=_res_cats, fill_value=0.0)
-                print("  [demolition] excess-vacancy target %.0f units (share %.2f)" % (
-                    _et.sum().sum(), float(_vr["excess_share"])))
+                _raw = _et.sum(axis=1)
+                _normal = demolition_rates[_res_cats].sum(axis=1)
+                # cap: the excess part of a city at most multiple x max(2021-2024 units a year,
+                # min_units) (default off); the normal targets are not capped
+                _cap_cfg = _vr.get("excess_cap", {}) or {}
+                _cap = _missing = pd.Series(np.nan, index=_et.index)
+                if _cap_cfg.get("enabled", False):
+                    _et, _cap, _missing = demolition_stock.cap_excess(
+                        _et, demolition_stock.residential_history(demolition_stock_rates.to_frame()),
+                        float(_cap_cfg["multiple"]), float(_cap_cfg["min_units"]))
+                print("  [demolition] excess-vacancy target %.0f units (share %.2f, margin %.3f), "
+                      "after cap %.0f" % (_raw.sum(), float(_vr["excess_share"]), _margin, _et.sum().sum()))
                 demolition_rates[_res_cats] = np.maximum(demolition_rates[_res_cats], _et)
+                # per-city parts, before the vacancy floor (actual removals: volume log)
+                _xl = pd.DataFrame({"year": year, "normal_target": _normal, "excess_raw": _raw,
+                                    "cap": _cap, "history_missing": _missing,
+                                    "excess_capped": _et.sum(axis=1),
+                                    "final_target": demolition_rates[_res_cats].sum(axis=1)})
+                _xl = _xl[(_xl.excess_raw > 0) | (_xl.normal_target > 0)]
+                _run = (os.path.basename(orca.get_injectable("data_out_dir"))
+                        if orca.is_injectable("data_out_dir") else "test")
+                _xp = os.path.join("runs", "simulate_logs", f"demolition_excess_{_run}.csv")
+                os.makedirs(os.path.dirname(_xp), exist_ok=True)
+                _xl.rename_axis("city_id").to_csv(_xp, mode="a", header=not os.path.exists(_xp))
             print("  [demolition] vacancy response: residential target %.0f -> %.0f units" % (
                 _before, demolition_rates[_res_cats].sum().sum()))
     else:

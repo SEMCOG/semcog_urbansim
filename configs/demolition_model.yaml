@@ -50,6 +50,18 @@ vacancy_response:
   # and at least excess_share x the vacant units above the city's target vacancy (input
   # target table); Detroit 2010-2019 removed ~8% of its excess vacant units a year. 0 = off.
   excess_share: 0.2              # run5175 (test value; steady excess ~ HH loss / share)
+  # Band (test, default 0): the excess is counted above target vacancy + excess_margin, so small
+  # vacancy changes stay as housing supply. Test values 0.02 / 0.04 (median city range of Census
+  # 2010/2020 and ACS 2020-24 vacancy: 3.2 points; a test value, not a measured band).
+  excess_margin: 0.0
+  # Cap (test, default off): the excess part of a city's yearly target at most
+  # multiple x max(its 2021-2024 residential units demolished a year, min_units); cities
+  # without a history record get the min_units cap (flagged in the excess log). The normal
+  # targets (stock rate, vacant units) are not capped. Log: runs/simulate_logs/demolition_excess_<run>.csv
+  excess_cap:
+    enabled: false
+    multiple: 2.0
+    min_units: 5
 # Vacancy floor in all cities (Detroit keeps its neighborhood floor above), and
 # demolished space not rebuilt by the developers (vacancy_floor.py). Base-year vacancy
 # = the base-year column of the target vacancy tables.
