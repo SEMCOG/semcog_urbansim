@@ -52,9 +52,11 @@ models:
                 years: 0
             # yearly feedback toward the city household targets (lcm_utils._city_target_feedback):
             # csv in configs (city_id, unit_id, t<year>); beta = placement response to the factor;
-            # drift inside +-tolerance x households is left to the model; empty targets = off
+            # drift inside +-tolerance x households is left to the model; empty targets = off.
+            # hlcm_city_targets.csv: 265 target units, t2025-t2055, from the City Household
+            # Targets review (smoothed for simulation) + the Memphis 2027 event households.
             city_target_feedback:
-                targets:
+                targets: hlcm_city_targets.csv
                 beta: 0.65
                 gain: 1.0
                 tolerance: 0.005
