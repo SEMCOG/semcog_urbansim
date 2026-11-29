@@ -1097,6 +1097,94 @@ def _hlcm_city_factors(calibration, year=None):
     return df[col]
 
 
+_CITY_FEEDBACK = {}
+
+
+def _unit_households(bid, bld_city, unit):
+    """Placed households by target unit: building_id series, building city series, city -> unit."""
+    city = bld_city.reindex(bid[bid >= 0].to_numpy())
+    return city.map(unit).value_counts()
+
+
+def _end_of_year_households(year):
+    """(household building_id, building city_id) at the end of year, from this run's h5 or,
+    in a resumed run, from the checkpoint h5. None when neither holds the year."""
+    paths = [orca.get_injectable('run_h5')] if orca.is_injectable('run_h5') else []
+    if orca.is_injectable('use_checkpoint') and orca.get_injectable('use_checkpoint'):
+        paths.append(os.path.join(utils.get_runs_dir(), orca.get_injectable('runnum_to_resume')))
+    for p in paths:
+        if not p or not os.path.exists(p):
+            continue
+        with pd.HDFStore(p, 'r') as st:
+            if '/%d/households' % year in st.keys():
+                return (st['/%d/households' % year]['building_id'],
+                        st['/%d/buildings' % year]['city_id'])
+    return None
+
+
+def _city_target_feedback(calibration, year):
+    """Yearly multiplier (city_id -> m) on the HLCM city factors that steers each target unit
+    toward its household target (models.hlcm.calibration.city_target_feedback).
+    Targets: csv in configs with city_id, unit_id and t<year> = the unit's household target
+    (a unit is a city, a village + township join or a Detroit neighborhood). Computed once a
+    year, at the first HLCM step, before any household of the year is placed:
+      drift    = target(year-1) - unit households at the end of year-1 (outside the tolerance
+                 band +-tolerance x households, else 0)
+      expected = target(year) - households now - drift   (the target change + this year's
+                 removals: what the scheduled factors are made to place)
+      m        = ((expected + drift + eps) / (expected + eps)) ** (gain / beta)
+    beta is the placement response to the factor (placements ~ factor ** beta inside the
+    large area). Units under min_households keep m = 1. Empty setting: off (None)."""
+    cfg = calibration.get('city_target_feedback') or {}
+    if not cfg.get('targets') or year is None:
+        return None
+    year = int(year)
+    if year in _CITY_FEEDBACK:
+        return _CITY_FEEDBACK[year]
+    name = cfg['targets']
+    path = name if os.path.isabs(name) else os.path.join(misc.configs_dir(), name)
+    tg = pd.read_csv(path, index_col='city_id')
+    for y in (year - 1, year):
+        if 't%d' % y not in tg.columns:
+            raise ValueError('city target feedback: %s has no column t%d' % (path, y))
+    beta, gain = float(cfg.get('beta', 0.65)), float(cfg.get('gain', 1.0))
+    tol, min_hh = float(cfg.get('tolerance', 0.005)), float(cfg.get('min_households', 500))
+    lo, hi = cfg.get('clip', (0.5, 2.0))
+    unit = tg['unit_id']
+    T = tg.groupby('unit_id')[['t%d' % (year - 1), 't%d' % year]].first()
+    bld_city = orca.get_table('buildings').to_frame(['city_id'])['city_id']
+    h_now = _unit_households(orca.get_table('households').to_frame(['building_id'])['building_id'],
+                             bld_city, unit).reindex(T.index).fillna(0)
+    prev = _end_of_year_households(year - 1)
+    if prev is None:
+        print('[city feedback] %d: no households for the end of %d; drift 0' % (year, year - 1),
+              flush=True)
+        h_end = h_now.copy()
+        drift = pd.Series(0.0, index=T.index)
+    else:
+        h_end = _unit_households(prev[0], prev[1], unit).reindex(T.index).fillna(0)
+        drift = T['t%d' % (year - 1)] - h_end
+    band = tol * h_end
+    drift_eff = np.sign(drift) * (drift.abs() - band).clip(lower=0)
+    expected = T['t%d' % year] - h_now - drift
+    eps = (0.01 * h_now).clip(lower=5)
+    m = (((expected + drift_eff).clip(lower=0) + eps) / (expected.clip(lower=0) + eps)) ** (gain / beta)
+    m = m.clip(lo, hi).where(h_end >= min_hh, 1.0)
+    out = unit.map(m).fillna(1.0)
+    diag = pd.DataFrame({'target_prev': T['t%d' % (year - 1)], 'hh_end_prev': h_end,
+                         'drift': drift, 'drift_band': drift_eff, 'target': T['t%d' % year],
+                         'hh_now': h_now, 'expected': expected, 'm': m})
+    if orca.is_injectable('data_out_dir'):
+        d = os.path.join(orca.get_injectable('data_out_dir'), 'city_feedback')
+        os.makedirs(d, exist_ok=True)
+        diag.to_csv(os.path.join(d, '%d.csv' % year))
+    print('[city feedback] %d: %d units | sum |drift| %d (outside band %d) | m min %.3f median %.3f '
+          'max %.3f | %d at clip' % (year, len(T), drift.abs().sum(), drift_eff.abs().sum(), m.min(),
+                                     m.median(), m.max(), int(((m <= lo) | (m >= hi)).sum())), flush=True)
+    _CITY_FEEDBACK[year] = out
+    return out
+
+
 def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_calibration_config=None):
 
     # TODO: Update simulate steps with lcm nn model
@@ -1441,6 +1529,9 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
                                      % city_factors.name)
                 print('[city factors] %s: year %s uses %s' % (model_name, _yr_cf, city_factors.name), flush=True)
             city_arr = city_arr ** fade
+            feedback = _city_target_feedback(calibration, _yr_cf)
+            if feedback is not None:
+                city_arr = city_arr * bld_city.map(feedback).fillna(1.0).to_numpy()
             tract_segment_adj_arr = tract_segment_adj_arr * city_arr
 
         # Apply individual weight components

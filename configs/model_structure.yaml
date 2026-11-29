@@ -48,6 +48,16 @@ models:
             city_factor_fade:
                 start_year: 2030
                 years: 0
+            # yearly feedback toward the city household targets (lcm_utils._city_target_feedback):
+            # csv in configs (city_id, unit_id, t<year>); beta = placement response to the factor;
+            # drift inside +-tolerance x households is left to the model; empty targets = off
+            city_target_feedback:
+                targets:
+                beta: 0.65
+                gain: 1.0
+                tolerance: 0.005
+                clip: [0.5, 2.0]
+                min_households: 500
             # tract pattern prior (lcm_utils._hlcm_pattern_prior): the calibrator target x
             # clip(tract base share / large-area base share of the segment, 0.5, 2) ** beta;
             # keeps the base-year differences between tracts. run5175: on, beta 1.0.

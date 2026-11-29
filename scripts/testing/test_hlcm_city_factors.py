@@ -92,3 +92,68 @@ def test_without_yearly_columns_year_is_ignored(tmp_path):
     f = lcm_utils._hlcm_city_factors({"city_factors": "hlcm_city_factors.csv"}, 2040)
     assert f.to_dict() == {4130: 0.9, 4005: 1.2}
 
+
+# ---- city target feedback (models.hlcm.calibration.city_target_feedback) ------------------
+@pytest.fixture
+def feedback_world(tmp_path, monkeypatch):
+    """Units A (cities 1, 2), B (3), D (5) and the small unit C (4). End of 2030 in the run h5:
+    A 1000, B 1000, D 1000, C 100 households; now (2031, after removals): A 950, B 960, D 990, C 95."""
+    lcm_utils._CITY_FEEDBACK.clear()
+    cities = {1: "A", 2: "A", 3: "B", 4: "C", 5: "D"}
+    pd.DataFrame({"city_id": list(cities), "unit_id": list(cities.values()),
+                  "t2030": [1020, 1020, 980, 100, 1003], "t2031": [1120, 1120, 1000, 100, 1010]}
+                 ).to_csv(tmp_path / "targets.csv", index=False)
+    bld = pd.DataFrame({"city_id": [1, 2, 3, 4, 5]}, index=pd.Index([10, 20, 30, 40, 50], name="building_id"))
+    end = pd.Series([10] * 600 + [20] * 400 + [30] * 1000 + [40] * 100 + [50] * 1000, name="building_id")
+    now = pd.Series([10] * 560 + [20] * 390 + [30] * 960 + [40] * 95 + [50] * 990 + [-1] * 300,
+                    name="building_id")
+    h5 = str(tmp_path / "run9999.h5")
+    with pd.HDFStore(h5, "w") as st:
+        st["/2030/households"] = end.to_frame()
+        st["/2030/buildings"] = bld
+    orca.add_table("buildings", bld)
+    orca.add_table("households", now.to_frame())
+    orca.add_injectable("run_h5", h5)
+    orca.add_injectable("data_out_dir", str(tmp_path / "run9999"))
+    yield {"targets": "targets.csv"}
+    lcm_utils._CITY_FEEDBACK.clear()
+    for k in ("run_h5", "data_out_dir"):
+        orca.orca._INJECTABLES.pop(k, None)
+
+
+def test_feedback_off_when_setting_empty():
+    assert lcm_utils._city_target_feedback({}, 2031) is None
+    assert lcm_utils._city_target_feedback({"city_target_feedback": {"targets": ""}}, 2031) is None
+
+
+def test_feedback_steers_toward_targets(feedback_world, tmp_path):
+    m = lcm_utils._city_target_feedback({"city_target_feedback": feedback_world}, 2031)
+    k = 1 / 0.65
+    # A: drift +20 (band 5 -> 15), expected 1120 - 950 - 20 = 150, eps 9.5
+    assert m[1] == m[2] == pytest.approx(((150 + 15 + 9.5) / (150 + 9.5)) ** k)
+    # B: drift -20 (band 5 -> -15), expected 1000 - 960 + 20 = 60, eps 9.6
+    assert m[3] == pytest.approx(((60 - 15 + 9.6) / (60 + 9.6)) ** k)
+    assert m[1] > 1 > m[3]
+    assert m[5] == 1.0          # D: drift +3 inside the band
+    assert m[4] == 1.0          # C: under min_households
+    diag = pd.read_csv(tmp_path / "run9999" / "city_feedback" / "2031.csv", index_col="unit_id")
+    assert diag.loc["A", "drift"] == 20 and diag.loc["A", "hh_now"] == 950
+
+
+def test_feedback_once_per_year(feedback_world):
+    cfg = {"city_target_feedback": feedback_world}
+    first = lcm_utils._city_target_feedback(cfg, 2031)
+    orca.add_table("households", pd.DataFrame({"building_id": [10] * 5000}))   # placements later in the year
+    assert lcm_utils._city_target_feedback(cfg, 2031) is first
+
+
+def test_feedback_without_previous_year_is_neutral(feedback_world, tmp_path):
+    with pd.HDFStore(str(tmp_path / "run9999.h5"), "w"):
+        pass
+    m = lcm_utils._city_target_feedback({"city_target_feedback": feedback_world}, 2031)
+    assert (m == 1.0).all()
+
+
+def test_feedback_missing_target_year_stops(feedback_world):
+    with pytest.raises(ValueError, match="t2032"):
+        lcm_utils._city_target_feedback({"city_target_feedback": feedback_world}, 2032)
