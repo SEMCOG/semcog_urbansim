@@ -40,8 +40,10 @@ models:
             # city factors (net-change calibration): csv in configs (city_id, factor,
             # hlcm_model) made by scripts/estimation/make_city_factors.py for one HLCM
             # model set; empty = no factors. A warning shows when hlcm_model differs from
-            # the HLCM model folder of the run. hlcm_city_factors.csv = iteration 3 for
-            # models_26Nov09 (fitted on 2031-2045, 2010-25 trend; run5175, 2026-11-16).
+            # the HLCM model folder of the run. hlcm_city_factors.csv = it3 for models_26Nov09:
+            # yearly columns f2026-f2055 toward the reviewed city household targets (it2 from
+            # run5195 x the yearly feedback m of run5196; 1.0 for units under 500 households;
+            # tested in run5197/run5198 with the city target feedback on, 2026-11-28).
             city_factors: hlcm_city_factors.csv
             # fade of the city factors after start_year: factor ** exp(-(year - start_year)
             # / years), so a city's recent trend weakens over time; years 0 = off
