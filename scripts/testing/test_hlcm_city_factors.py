@@ -99,6 +99,11 @@ def feedback_world(tmp_path, monkeypatch):
     """Units A (cities 1, 2), B (3), D (5) and the small unit C (4). End of 2030 in the run h5:
     A 1000, B 1000, D 1000, C 100 households; now (2031, after removals): A 950, B 960, D 990, C 95."""
     lcm_utils._CITY_FEEDBACK.clear()
+    # empty orca registries for this test (restored after it): columns or injectables that
+    # other test modules register (e.g. a computed buildings.city_id) must not apply here
+    for name in ("_TABLES", "_COLUMNS", "_BROADCASTS", "_INJECTABLES",
+                 "_TABLE_CACHE", "_COLUMN_CACHE", "_INJECTABLE_CACHE"):
+        monkeypatch.setattr(orca.orca, name, {})
     cities = {1: "A", 2: "A", 3: "B", 4: "C", 5: "D"}
     pd.DataFrame({"city_id": list(cities), "unit_id": list(cities.values()),
                   "t2030": [1020, 1020, 980, 100, 1003], "t2031": [1120, 1120, 1000, 100, 1010]}
