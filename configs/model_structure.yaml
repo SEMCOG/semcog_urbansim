@@ -72,8 +72,8 @@ models:
             # gets which picked slot, so large households go more often to tracts where
             # they were common in the base year; tract and city counts do not change
             size_match:
-                enabled: false
-                beta: 1.0
+                enabled: true
+                beta: 2.0
                 clip: [0.5, 2.0]
                 shrink_k: 5
 
