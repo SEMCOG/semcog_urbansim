@@ -59,7 +59,7 @@ vacancy_response:
   # without a history record get the min_units cap (flagged in the excess log). The normal
   # targets (stock rate, vacant units) are not capped. Log: runs/simulate_logs/demolition_excess_<run>.csv
   excess_cap:
-    enabled: false
+    enabled: true
     multiple: 2.0
     min_units: 5
 # Vacancy floor in all cities (Detroit keeps its neighborhood floor above), and
