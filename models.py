@@ -3314,13 +3314,22 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
         # year, so the pressure ratio is not used (it moved < 2% of the volume).
         sp = demolition_stock.stock_rate_cfg(cfg)
         b_stock = b.assign(households=b["b_total_households"])
-        stock = demolition_stock.stock_by_city(b_stock, la_b, sp)
+        # protected storefronts are not in the non-res stock
+        stock = demolition_stock.stock_by_city(b_stock, la_b, sp, exclude=storefront)
         if len(demolition_stock_rates) == 0:
             raise FileNotFoundError(
                 "volume_method stock_rate needs configs/demolition_stock_rates.csv "
                 "(PYTHONPATH=. python scripts/estimation/demolition_calibration.py --stock-rates-only)")
         rates, city_la, city_floor = demolition_stock.rates_by_city(demolition_stock_rates.to_frame())
         demolition_rates = demolition_stock.stock_targets(stock, rates, rate_mult)
+        # non-res target capped by the city's 2021-2024 volume
+        _nr = demolition_stock.NONRES_CATEGORY
+        _before = demolition_rates[_nr].sum()
+        demolition_rates[_nr] = demolition_stock.nonres_history_cap(
+            demolition_rates[_nr], demolition_stock_rates.to_frame(), stock[_nr],
+            sp["nonres_cap_mult"], sp["nonres_cap_floor"])
+        print("  [demolition] non-res history cap: target %.0f -> %.0f sqft" % (
+            _before, demolition_rates[_nr].sum()))
         # vacancy response (default off): outside Detroit, the residential target is at
         # least rate x vacant units of the type (2021-2024: about 1.1% of the vacant units
         # a year, ACS; reviews/demolition_response). The vacancy floor below still applies.

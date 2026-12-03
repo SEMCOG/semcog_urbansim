@@ -24,7 +24,7 @@ nonresidential:
     building_age: 0.3154259736259077
 min_age_eligible: 10
 max_res_occupancy_eligible: 0.85
-max_nonres_occupancy_eligible: 0.85
+max_nonres_occupancy_eligible: 0.25
 scenario_rate_multiplier: 1.0
 # Yearly target: fixed_volume = 2021-2024 city volumes (demolition_rates.csv);
 # stock_rate = rate x current stock (demolition_stock_rates.csv, demolition_stock.py)
@@ -32,6 +32,8 @@ volume_method: stock_rate
 stock_rate:
   res_stock_max_year_built: 1949
   nonres_stock_max_year_built: 1969
+  nonres_history_cap_mult: 2.0
+  nonres_history_cap_floor: 0.002
 detroit:
   large_area_ids: [5]
   rate_per_vacant_unit: 0.042          # 2021-2024 demolitions per ACS "other vacant" unit

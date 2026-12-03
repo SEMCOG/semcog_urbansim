@@ -30,6 +30,8 @@ def stock_rate_cfg(cfg):
         "exempt_types":          list(ex.get("building_types", list(RES_CATEGORIES.values()))),
         "exempt_max_units":      ex.get("max_units", 4),
         "min_age":               cfg.get("min_age_eligible", 10),
+        "nonres_cap_mult":       s.get("nonres_history_cap_mult", 2.0),
+        "nonres_cap_floor":      s.get("nonres_history_cap_floor", 0.002),
     }
 
 
@@ -52,18 +54,21 @@ def vacant_pool_mask(b, la, p):
     )
 
 
-def stock_by_city(b, la, p):
+def stock_by_city(b, la, p, exclude=None):
     """Stock per city and category (index city_id, columns CATEGORIES).
 
     Residential outside Detroit: units of type k built before the cut year.
     Detroit residential: units of type k in the vacant pool.
-    Non-residential: sqft of buildings built before the non-res cut year.
+    Non-residential: sqft of buildings built before the non-res cut year,
+    without the buildings in exclude (boolean Series on b).
     b also needs city_id and year_built.
     """
     detroit = la.isin(p["detroit_la_ids"])
     pool = vacant_pool_mask(b, la, p)
     old_res = b["year_built"] <= p["res_max_year_built"]
     old_nonres = b["year_built"] <= p["nonres_max_year_built"]
+    if exclude is not None:
+        old_nonres &= ~exclude.reindex(b.index, fill_value=False)
     out = {}
     for cat, btype in RES_CATEGORIES.items():
         in_stock = (b["building_type_id"] == btype) & np.where(detroit, pool, old_res)
@@ -87,6 +92,15 @@ def stock_targets(stock, rates, rate_mult=1.0):
     """Yearly target per city and category: rate x current stock x multiplier."""
     cities = rates.index.union(stock.index)
     return rates.reindex(cities).fillna(0.0) * stock.reindex(cities).fillna(0.0) * rate_mult
+
+
+def nonres_history_cap(targets, stock_rates, stock, mult, floor):
+    """Non-res target per city capped at max(mult x 2021-2024 yearly volume,
+    floor x non-res stock of stock_by_city). targets, stock: Series by city_id."""
+    r = stock_rates[stock_rates["category"] == NONRES_CATEGORY].set_index("city_id")
+    vol = r["volume_2021_2024"].reindex(targets.index).fillna(0.0)
+    cap = np.maximum(mult * vol, floor * stock.reindex(targets.index).fillna(0.0))
+    return np.minimum(targets, cap)
 
 
 def vacancy_targets(b, la, p, rate):
