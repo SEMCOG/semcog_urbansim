@@ -76,14 +76,14 @@ vacancy_floor:
   # Screen on run5198 (reviews/joint_supply_1201): tolerance 0.02 keeps 73% of the removals and halves the
   # region gap to target in 2055 (37.3% -> 38.4% vs 40.1%).
   nonres_target_floor:
-    enabled: false
+    enabled: true   # adopted 2026-12-04 (run5202)
     tolerance: 0.02
   # Business rebuild share (0 = old rule, demolished space is never rebuilt): part of the scored business
   # demolition that the developer target does not subtract, so the developer may build it again where jobs
   # remain. Scheduled demolition is always subtracted in full. 2010-24 the small commercial MCDs replaced
   # about 3/4 of their demolition; screen (reviews/nonres_small_mcd_1203/ab_screen.py) with the target floor
   # and least-loss: r 0.75 -> region 2055 job-space vacancy ~40.0% vs 40.4% target.
-  nonres_rebuild_share: 0.0
+  nonres_rebuild_share: 0.75   # adopted 2026-12-04 (run5202: region 2055 vacancy 40.1% vs 40.5% target)
 residential_detroit:
   is_calibrated: true
   score: odds
