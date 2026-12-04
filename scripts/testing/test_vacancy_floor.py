@@ -59,3 +59,21 @@ def test_demolition_cap_stops_at_the_floor():
     # 5,614 units, 1,141 vacant (20.3%): removing x vacant units stops at the floor
     x = demolition_stock.floor_cap(1141, 5614, 0.1015)
     assert (1141 - x) / (5614 - x) == pytest.approx(0.1015, abs=1e-3)
+
+
+def test_nonres_target_floor_cap():
+    # city 1: retail 1,000 spaces / 500 jobs (target 0.40), office 1,000 spaces / 700 jobs (target 0.20);
+    # 10 sqft per space. City target = 0.30, vacancy = 0.40, so 1,000 - (0.30 x 2,000) = 400 vacant spaces
+    # above the floor can go: (800 - 0.30 x 2,000) / 0.70 = 285.7 spaces = 2,857 sqft.
+    b = pd.DataFrame({"city_id": [1, 1, 2, 3], "building_type_id": [23, 21, 23, 99],
+                      "job_spaces": [1000, 1000, 100, 50], "non_residential_sqft": [10000, 10000, 1000, 500]},
+                     index=[10, 11, 12, 13])
+    jobs = pd.Series({10: 500, 11: 700, 12: 95})
+    tgt = pd.Series({(1, "retail"): 0.40, (1, "office"): 0.20, (2, "retail"): 0.30})
+    groups = {23: "retail", 21: "office"}
+    cap = vf.nonres_target_floor_cap(b, jobs, tgt, groups)
+    assert cap[1] == pytest.approx((800 - 0.30 * 2000) / 0.70 * 10)
+    assert cap[2] == 0                                  # 5% vacant, below its 30% target: no demolition
+    assert 3 not in cap.index                           # type outside the form groups: no cap (inf in the model)
+    loose = vf.nonres_target_floor_cap(b, jobs, tgt, groups, tolerance=0.30)
+    assert loose[2] == pytest.approx((5 - 0.0) / 1.0 * 10)   # floor 0: all vacant spaces may go

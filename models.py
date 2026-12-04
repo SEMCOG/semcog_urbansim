@@ -3454,6 +3454,24 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
     if stock_mode:
         # Detroit mixed-use buildings with households are not demolished either
         nonres_ok &= ~la_b.isin(sp["detroit_la_ids"]) | (b["b_total_households"] == 0)
+        # Business target floor (default off): scored business demolition stops where the city's
+        # job-space vacancy would fall below its target vacancy of the year minus a tolerance
+        # (reviews/joint_supply_1201/nonres_floor_screen.py, 2026-12-01).
+        _ntf = (cfg.get("vacancy_floor", {}) or {}).get("nonres_target_floor", {}) or {}
+        if _ntf.get("enabled", False):
+            _groups = {grp: v for grp, v in orca.get_injectable("btype_form_map").items() if grp != "residential"}
+            _btype_group = {bt: grp for grp, gdef in _groups.items() for bt in gdef["btypes"]}
+            _j = jobs.to_frame(["building_id", "home_based_status"])
+            _nonhome = _j[_j.home_based_status == 0].building_id.value_counts()
+            _tgt = orca.get_table("target_nonres_vacancies_mcd").to_frame()[str(year)].astype(float)
+            _cap = vacancy_floor.nonres_target_floor_cap(
+                b, _nonhome, _tgt, _btype_group, float(_ntf.get("tolerance", 0.0)))
+            _before = demolition_rates["typenonsqft"].sum()
+            _capped = np.minimum(demolition_rates["typenonsqft"],
+                                 _cap.reindex(demolition_rates.index).fillna(np.inf))
+            demolition_rates["typenonsqft"] = _capped
+            print("  [demolition] business target floor (tolerance %.3f): target %.0f -> %.0f sqft"
+                  % (float(_ntf.get("tolerance", 0.0)), _before, _capped.sum()))
     nonres_eligible = b.loc[nonres_ok]
     sample(
         demolition_rates.typenonsqft,

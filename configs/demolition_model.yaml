@@ -71,6 +71,13 @@ vacancy_floor:
   share_of_base: 0.5       # nonres job-space measure: floor = share x base-year vacancy
   res_share_of_base: 0.8   # housing share (default = share_of_base); 0.8 with res_min 0 never exceeds base
   detroit_target_floor: true  # true: Detroit neighborhoods are not demolished below their target vacancy of the year
+  # Business target floor (false = old behavior): scored business demolition stops where the city's job-space
+  # vacancy (developer measure) would fall below its target vacancy of the year minus the tolerance.
+  # Screen on run5198 (reviews/joint_supply_1201): tolerance 0.02 keeps 73% of the removals and halves the
+  # region gap to target in 2055 (37.3% -> 38.4% vs 40.1%).
+  nonres_target_floor:
+    enabled: false
+    tolerance: 0.02
 residential_detroit:
   is_calibrated: true
   score: odds
