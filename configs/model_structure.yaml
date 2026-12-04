@@ -85,13 +85,13 @@ models:
         supply_variable: job_spaces
         vacant_variable: vacant_job_spaces
         # lift scheduled-event non-residential space in the job choice; 1.0 disables.
-        # 1.0 on this branch to reproduce run5175 (forecast_2055 #133 default: 2.0); a test
-        # option for the next step (about 90% of the new non-res space 2026-30 is events)
+        # 20 with max_age 30 = the forecast_2055 value (#133); about 90% of the new non-res
+        # space 2026-30 is events
         event_boost:
             factor: 20.0
             # years after year_built the lift applies; 0 = for the whole run
             max_age: 30
-        # New-building job stock (non-home-based ELCM; default off; test 2026-11-16). A building
+        # New-building job stock (non-home-based ELCM; on since 2026-11-30, false = old behavior). A building
         # built after the base year is scored with the job stock of an occupied building of its
         # type in its large area (median occupancy, sector mix), faded over decay_years; only the
         # scored features change, not the slot capacity (lcm_utils.impute_new_building_stock).
