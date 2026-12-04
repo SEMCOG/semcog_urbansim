@@ -885,6 +885,17 @@ def _hlcm_stratified_counts(tract_ids, log_scores, tract_weights, n):
     return out, diag
 
 
+def _stratified_tract_weights(tract_weights, calibration, strength):
+    """Tract weights for the stratified counts. With calibration stratified_strength true
+    they are clipped and raised to the calibrator strength, as on the score path
+    (_hlcm_tract_adjustment); false keeps the shrunk weights unchanged (old behavior,
+    effective strength about 1)."""
+    if not calibration.get('stratified_strength', False):
+        return tract_weights
+    lo, hi = calibration.get('clip', (0.5, 2.0))
+    return pd.Series(tract_weights, dtype='float64').clip(lower=float(lo), upper=float(hi)) ** float(strength)
+
+
 def _pick_stratified(scores, log_scores, tract_ids, counts, method, seed=0):
     """Draw each tract's allotted slots with the model's own scores.
 
@@ -1568,14 +1579,16 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
         if (calibration.get('method', 'score') == 'stratified'
                 and tract_ids is not None):
             counts, cdiag = _hlcm_stratified_counts(
-                tract_ids, logit_model, tract_predicted_weights, n)
+                tract_ids, logit_model,
+                _stratified_tract_weights(tract_predicted_weights, calibration, cal_strength), n)
             picked_idx = _pick_stratified(pred_weighted, logit_model, tract_ids,
                                           counts, placement, seed=_seed)
             print('[Stratified] %s: %d of %d slots over %d tracts | %d tracts at '
-                  'capacity | mean |ln w| %.4f'
+                  'capacity | mean |ln w| %.4f | strength applied %s'
                   % (model_name, cdiag.get('placed', 0), cdiag.get('asked', 0),
                      cdiag.get('tracts', 0), cdiag.get('at_capacity', 0),
-                     cdiag.get('tilt', 0.0)))
+                     cdiag.get('tilt', 0.0),
+                     bool(calibration.get('stratified_strength', False))))
         else:
             picked_idx = pick_slots(
                 pred_weighted, n, placement, seed=_seed,

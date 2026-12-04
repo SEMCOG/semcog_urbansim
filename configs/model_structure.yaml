@@ -13,6 +13,9 @@ models:
             clip: [0.5, 2.0]
             # score: add ln(w) to each slot's key | stratified: set per-tract slot counts
             method: stratified
+            # stratified only: true applies clip and strength to the tract weights of the
+            # counts, as the score path does; false = old behavior (effective strength ~1)
+            stratified_strength: false
             # floor (use lower bound if weight not found) | neutral (1)
             zero_base_share: neutral
             # weight units built during the run by the base-year mix of comparable new stock
