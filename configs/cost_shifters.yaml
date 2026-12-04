@@ -1,8 +1,8 @@
 calibration:
     calibration_geography_id: city_id
     # business forms only (housing never uses them): city shifters calibrated 2017-2018 on the old
-    # prices, last changed 2023. false = no shifter.
-    apply_non_residential: true
+    # prices, last changed 2023. false = no shifter (decision 2026-12-02; run5202).
+    apply_non_residential: false
     proforma_cost_shifters:
         residential:
             501: 0.3
