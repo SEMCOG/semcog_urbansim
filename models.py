@@ -5209,6 +5209,38 @@ def residential_developer(
     sync_parcel_improvement_values()
 
 
+def _nonres_group_passes(develop, target_units, feas_name, least_loss):
+    """Developer passes for one city x business form group.
+
+    develop(target, record, **kw): run_developer for the group. The profit pass (no profit
+    argument) leaves only the profitable proposals in the city table feas_name. With
+    least_loss, the full table minus the parcels built in this group goes back to orca after
+    the profit pass, also when that pass filled the target, so the later groups of the city
+    keep their loss-making proposals. The least-loss pass then builds the rest of the target
+    from the proposals with the least loss per sqft.
+    Returns (spaces added, parcels to update, profit picks, least-loss picks,
+    least-loss spaces or None when the least-loss pass did not run).
+    """
+    full_city = orca.get_table(feas_name).to_frame() if least_loss else None
+    rec, rec_ll, added_ll, pids_ll = [], [], None, []
+    spaces_added, pids = develop(target_units, rec)
+    if least_loss:
+        built = pd.concat(rec).parcel_id if rec else []
+        orca.add_table(feas_name, full_city[~full_city.index.isin(built)])
+        rest = target_units - int(spaces_added)
+        if rest > 0:
+            added_ll, pids_ll = develop(
+                rest, rec_ll, profit="unprofitable",
+                # equal chance in the least-loss pool (the default weights need profit > 0)
+                profit_to_prob_func=lambda d: pd.Series(1.0 / len(d), index=d.index))
+            if rec_ll:
+                # run_developer keeps built parcels in the table when profit is set: drop them
+                ft = orca.get_table(feas_name).to_frame()
+                orca.add_table(feas_name, ft[~ft.index.isin(pd.concat(rec_ll).parcel_id)])
+    total = spaces_added + (added_ll or 0)
+    return total, list(pids) + list(pids_ll), rec, rec_ll, added_ll
+
+
 @orca.step()
 def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                               btype_form_map, building_sqft_per_job):
@@ -5364,35 +5396,10 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                 if ok.any() and (gs[ok] / rates[ok]).sum() > 0 else None
             )
 
-            # run nonres developer step
-            rec = []
-            # the profit pass keeps only profitable proposals in the city table: keep the full
-            # table for the least-loss pass
-            feas_name = "feasibility_city_%d" % cityid
-            full_city = orca.get_table(feas_name).to_frame() if least_loss else None
-            spaces_added, parcels_idx_to_update = run_developer(
-                target_units,
-                "city_%d" % cityid,
-                gdef["forms"],
-                orca.get_table("buildings"),
-                "job_spaces",
-                parcels.parcel_size,
-                parcels.ave_unit_size,
-                parcels.total_job_spaces,
-                "nonres_developer.yaml",
-                add_more_columns_callback=add_extra_columns_nonres,
-                bldg_sqft_per_job=group_sqft_per_job,
-                record=rec,
-            )
-            picked += [r.assign(year=year, city_id=cityid, group=group) for r in rec]
-
-            rest = target_units - int(spaces_added)
-            if least_loss and rest > 0:
-                built_pids = pd.concat(rec).parcel_id if rec else []
-                orca.add_table(feas_name, full_city[~full_city.index.isin(built_pids)])
-                rec_ll = []
-                added_ll, pids_ll = run_developer(
-                    rest,
+            # run nonres developer step: profit pass, then (least_loss) the least-loss pass
+            def develop(target, record, **kw):
+                return run_developer(
+                    target,
                     "city_%d" % cityid,
                     gdef["forms"],
                     orca.get_table("buildings"),
@@ -5402,20 +5409,17 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                     parcels.total_job_spaces,
                     "nonres_developer.yaml",
                     add_more_columns_callback=add_extra_columns_nonres,
-                    # equal chance in the least-loss pool (the default weights need profit > 0)
-                    profit_to_prob_func=lambda d: pd.Series(1.0 / len(d), index=d.index),
                     bldg_sqft_per_job=group_sqft_per_job,
-                    profit="unprofitable",
-                    record=rec_ll,
+                    record=record,
+                    **kw,
                 )
-                if rec_ll:
-                    # the least-loss pass keeps the full table: drop the built parcels for later groups
-                    ft = orca.get_table(feas_name).to_frame()
-                    orca.add_table(feas_name, ft[~ft.index.isin(pd.concat(rec_ll).parcel_id)])
-                    picked += [r.assign(year=year, city_id=cityid, group=group, pool="least_loss")
-                               for r in rec_ll]
-                spaces_added += added_ll
-                parcels_idx_to_update = list(parcels_idx_to_update) + list(pids_ll)
+
+            spaces_added, parcels_idx_to_update, rec, rec_ll, added_ll = _nonres_group_passes(
+                develop, target_units, "feasibility_city_%d" % cityid, least_loss)
+            picked += [r.assign(year=year, city_id=cityid, group=group) for r in rec]
+            picked += [r.assign(year=year, city_id=cityid, group=group, pool="least_loss")
+                       for r in rec_ll]
+            if added_ll is not None:
                 row["built_least_loss"] = int(added_ll)
                 least_loss_total += int(added_ll)
 

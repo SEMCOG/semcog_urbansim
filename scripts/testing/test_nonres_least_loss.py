@@ -4,6 +4,8 @@
    proposals, sized in job spaces (non_residential_sqft / sqft per job - current spaces), and
    none larger than the remaining target (+ the overshoot tolerance).
 2. cost_shifter_callback: apply_non_residential false leaves business costs unchanged.
+3. _nonres_group_passes: after a profit pass that fills its target, the later groups of the city
+   still get their loss-making proposals (fix 2026-12-04).
 
 Developer.pick is replaced by a stub that records the pool it gets, so no model state is needed.
 """
@@ -78,6 +80,58 @@ def test_current_spaces_are_subtracted(pool):
     # 950 current spaces: parcel 1 nets 50, parcel 2 nets nothing (-850)
     _run(100, current=950)
     assert pool[0].index.tolist() == [1]
+
+
+def test_profit_pass_leaves_only_profitable_rows(pool):
+    # the behavior _nonres_group_passes repairs: run_developer without profit saves the city
+    # table filtered to max_profit > 0 (parcel 3)
+    ones = pd.Series(1.0, index=PARCELS)
+    models.run_developer(10, "city_1", ["warehouse"], None, "job_spaces", ones * 100_000,
+                         ones * 1000, ones * 0, "nonres_developer.yaml", bldg_sqft_per_job=400.0)
+    assert orca.get_table("feasibility_city_1").to_frame().index.tolist() == [3]
+
+
+# two groups of one city: retail has a profitable proposal (fills its target), office only a
+# loss-making one. The fake developer handles the table as run_developer does.
+GROUPS = pd.DataFrame({"form": ["retail", "office", "office"], "spaces": [10, 10, 10],
+                       "max_profit": [5.0, -1.0, -3.0]},
+                      index=pd.Index([1, 2, 3], name="parcel_id"))
+
+
+def _fake_develop(forms):
+    def develop(target, record, profit=None, profit_to_prob_func=None):
+        t = orca.get_table("feasibility_city_1").to_frame()
+        if profit is None:
+            t = t[t.max_profit > 0]                    # run_developer: profitable rows only
+        f = t[t.form.isin(forms) & ((t.max_profit > 0) if profit is None else (t.max_profit <= 0))]
+        f = f.sort_values("max_profit", ascending=False)
+        built = f[f.spaces.cumsum().shift(fill_value=0) < target]
+        if len(built):
+            record.append(built.reset_index()[["parcel_id", "form"]])
+        saved = t[~t.index.isin(built.index)] if profit is None else t  # profit set: built rows stay
+        orca.add_table("feasibility_city_1", saved)
+        return int(built.spaces.sum()), list(built.index)
+    return develop
+
+
+def _two_groups(least_loss):
+    orca.add_table("feasibility_city_1", GROUPS)
+    return [models._nonres_group_passes(_fake_develop([g]), 10, "feasibility_city_1", least_loss)
+            for g in ("retail", "office")]
+
+
+def test_later_group_keeps_least_loss_proposals():
+    retail, office = _two_groups(least_loss=True)
+    assert retail[0] == 10 and retail[4] is None        # profit pass filled: no least-loss pass
+    assert office[0] == 10 and office[4] == 10          # office built from its loss-making proposal
+    assert office[1] == [2]                             # the least loss first
+    # built parcels are gone from the table for the later groups; the rest stays
+    assert orca.get_table("feasibility_city_1").to_frame().index.tolist() == [3]
+
+
+def test_least_loss_off_keeps_old_behavior():
+    retail, office = _two_groups(least_loss=False)
+    assert retail[0] == 10 and office[0] == 0 and office[4] is None
 
 
 def _callback(apply_nonres):
