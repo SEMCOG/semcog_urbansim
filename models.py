@@ -3602,9 +3602,10 @@ def cost_shifter_callback(self, form, df, costs):
     cost_year = orca.get_injectable("construction_cost_year")
     to_year = yr if orca.get_injectable("remi_price_growth") else orca.get_injectable("remi_base_year")
     costs = costs * pce_ratios.get(to_year, 1.0) / pce_ratios[cost_year]
-    if form in orca.get_injectable("res_forms"):
-        return costs
     shifter_cfg = orca.get_injectable("cost_shifters")["calibration"]
+    # housing: no shifters (Apr 2026); business: switch, the city shifters date from 2017-2023
+    if form in orca.get_injectable("res_forms") or not shifter_cfg.get("apply_non_residential", True):
+        return costs
     geography = shifter_cfg["calibration_geography_id"]
     shifters = shifter_cfg["proforma_cost_shifters"]["non_residential"]
     for geo, geo_df in df.reset_index().groupby(geography):
