@@ -3416,8 +3416,10 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
 
     # Step-by-step volume per stratum, to find which rule limits demolition
     volume_log = []
+    space_trimmed = []  # buildings per city taken out of the selection by the job-space budget
 
-    def sample(targets, type_b, accounting, score_col, category):
+    def sample(targets, type_b, accounting, score_col, category, space_cap=None, space_btypes=()):
+        # space_cap: job spaces per city the selection may remove (business target floor)
         for city_id, target in targets[targets > 0].items():
             rel_b = type_b[type_b.city_id == city_id]
             if stock_mode:
@@ -3447,10 +3449,15 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
                 chosen = rng.choice(len(rel_b), size=size, replace=False, p=w_arr)
                 sampled = rel_b.iloc[chosen]
                 sampled = sampled[sampled[accounting].cumsum() <= int(limit)]
+                if space_cap is not None and city_id in space_cap.index:
+                    n = len(sampled)
+                    sampled = vacancy_floor.trim_to_space_cap(sampled, space_cap[city_id], space_btypes)
+                    space_trimmed.append(n - len(sampled))
                 row["demolished"] = sampled[accounting].sum()
                 buildings_idx.append(sampled)
 
     nonres_ok = allowed_b & eligible
+    _space_cap, _btype_group = None, {}
     if stock_mode:
         # Detroit mixed-use buildings with households are not demolished either
         nonres_ok &= ~la_b.isin(sp["detroit_la_ids"]) | (b["b_total_households"] == 0)
@@ -3466,9 +3473,11 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
             _tgt = orca.get_table("target_nonres_vacancies_mcd").to_frame()[str(year)].astype(float)
             _cap = vacancy_floor.nonres_target_floor_cap(
                 b, _nonhome, _tgt, _btype_group, float(_ntf.get("tolerance", 0.0)))
+            # sqft: approximate volume target; job spaces: exact budget on the selected buildings
+            _space_cap = _cap["job_spaces"]
             _before = demolition_rates["typenonsqft"].sum()
             _capped = np.minimum(demolition_rates["typenonsqft"],
-                                 _cap.reindex(demolition_rates.index).fillna(np.inf))
+                                 _cap["sqft"].reindex(demolition_rates.index).fillna(np.inf))
             demolition_rates["typenonsqft"] = _capped
             print("  [demolition] business target floor (tolerance %.3f): target %.0f -> %.0f sqft"
                   % (float(_ntf.get("tolerance", 0.0)), _before, _capped.sum()))
@@ -3479,7 +3488,12 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
         "non_residential_sqft",
         "nonres_score",
         "typenonsqft",
+        space_cap=_space_cap,
+        space_btypes=list(_btype_group),
     )
+    if _space_cap is not None:
+        print("  [demolition] business target floor: job-space budget removed %d buildings from the "
+              "selection in %d cities" % (sum(space_trimmed), sum(n > 0 for n in space_trimmed)))
     res_ok = allowed_b & eligible & (b.non_residential_sqft == 0)
     if stock_mode:
         # In Detroit only fully vacant pool buildings: demolition moves no households

@@ -85,8 +85,31 @@ def test_nonres_target_floor_cap():
     tgt = pd.Series({(1, "retail"): 0.40, (1, "office"): 0.20, (2, "retail"): 0.30})
     groups = {23: "retail", 21: "office"}
     cap = vf.nonres_target_floor_cap(b, jobs, tgt, groups)
-    assert cap[1] == pytest.approx((800 - 0.30 * 2000) / 0.70 * 10)
-    assert cap[2] == 0                                  # 5% vacant, below its 30% target: no demolition
+    assert cap.job_spaces[1] == pytest.approx((800 - 0.30 * 2000) / 0.70)
+    assert cap.sqft[1] == pytest.approx((800 - 0.30 * 2000) / 0.70 * 10)
+    assert cap.job_spaces[2] == 0                       # 5% vacant, below its 30% target: no demolition
     assert 3 not in cap.index                           # type outside the form groups: no cap (inf in the model)
     loose = vf.nonres_target_floor_cap(b, jobs, tgt, groups, tolerance=0.30)
-    assert loose[2] == pytest.approx((5 - 0.0) / 1.0 * 10)   # floor 0: all vacant spaces may go
+    assert loose.sqft[2] == pytest.approx((5 - 0.0) / 1.0 * 10)   # floor 0: all vacant spaces may go
+
+
+def test_space_cap_holds_the_floor_with_mixed_sqft_per_space():
+    # retail 500 sqft per job space, office 200: the city mean (350) understates the job spaces
+    # that office demolition removes per sqft. City: 2,000 spaces, 1,200 jobs, target 30%.
+    b = pd.DataFrame({"city_id": 1, "building_type_id": [23] + [21] * 31,
+                      "job_spaces": [1000, 700] + [10] * 30,
+                      "non_residential_sqft": [500_000, 140_000] + [2_000] * 30},
+                     index=range(32))
+    jobs = pd.Series({0: 500, 1: 700})                  # the 30 small office buildings are vacant
+    tgt = pd.Series({(1, "retail"): 0.30, (1, "office"): 0.30})
+    groups = {23: "retail", 21: "office"}
+    cap = vf.nonres_target_floor_cap(b, jobs, tgt, groups)
+    picked = b.iloc[2:]                                 # the selection order of the score
+    vac = lambda gone: (800 - gone.job_spaces.sum()) / (2000 - gone.job_spaces.sum())  # noqa: E731
+    by_sqft = picked[picked.non_residential_sqft.cumsum() <= cap.sqft[1]]
+    assert vac(by_sqft) < 0.30                          # the sqft budget alone crosses the floor
+    kept = vf.trim_to_space_cap(picked, cap.job_spaces[1], groups)
+    assert vac(kept) >= 0.30                            # the job-space budget holds it
+    assert vac(picked.iloc[:len(kept) + 1]) < 0.30      # and keeps all it can
+    other = picked.assign(building_type_id=99)          # types outside the groups count 0 spaces
+    assert len(vf.trim_to_space_cap(other, cap.job_spaces[1], groups)) == len(other)
