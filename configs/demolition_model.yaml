@@ -60,7 +60,7 @@ vacancy_response:
   # targets (stock rate, vacant units) are not capped. Log: runs/simulate_logs/demolition_excess_<run>.csv
   excess_cap:
     enabled: true
-    multiple: 2.0
+    multiple: 4.0   # adopted 2026-12-04 (run5199/run5202: p90 city vacancy rise 3.25 -> 2.5 pts)
     min_units: 5
 # Vacancy floor in all cities (Detroit keeps its neighborhood floor above), and
 # demolished space not rebuilt by the developers (vacancy_floor.py). Base-year vacancy
