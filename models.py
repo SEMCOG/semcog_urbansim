@@ -4619,16 +4619,23 @@ def run_developer(
         if exclude_parcels:
             f = f[~f.index.isin(list(exclude_parcels))]
         f = f[f["max_profit"] > 0] if profit == "profitable" else f[f["max_profit"] <= 0]
-        # net units as in Developer.pick
-        f = f.assign(_net=res_capacity.net_units(f, dev.ave_unit_size, dev.current_units,
-                                                 dev.min_unit_size))
+        # net units as in Developer.pick (job spaces for the non-residential developer)
+        if supply_fname == "job_spaces":
+            net = ((f["non_residential_sqft"].values / dev.bldg_sqft_per_job).round()
+                   - dev.current_units.reindex(f.index).values)
+        else:
+            net = res_capacity.net_units(f, dev.ave_unit_size, dev.current_units,
+                                         dev.min_unit_size)
+        f = f.assign(_net=net)
         _funnel_step(fun, "form_unused_profit", f)
         for form, n in (min_units_by_form or {}).items():
             if "form" in f.columns:
                 f = f[(f["form"] != form) | (f["_net"] >= n)]
         _funnel_step(fun, "min_units", f)
         # phased parcels: no project larger than the land phase, none below the type's minimum
-        f = f[_land_phase_ok(f, f["_net"].values, dev.parcel_size)]
+        # (the phase rules are in housing units)
+        if supply_fname != "job_spaces":
+            f = f[_land_phase_ok(f, f["_net"].values, dev.parcel_size)]
         _funnel_step(fun, "land_phase", f)
         if profit == "unprofitable" or size_limit:
             # no proposal larger than the target of the call (+ the overshoot tolerance):
@@ -5273,6 +5280,16 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
             sqft_per_job, btype_group, rebuild_share) if orca.is_table("dropped_buildings")
             else pd.Series(dtype=float))
 
+    # least-loss pass: the space the profitable proposals leave unbuilt comes from the
+    # least-loss proposals (the amount follows the vacancy target, profit picks the sites)
+    with open(os.path.join(misc.configs_dir(), "nonres_developer.yaml")) as f:
+        least_loss = bool((yaml.load(f, Loader=yaml.FullLoader).get("least_loss") or {})
+                          .get("enabled", False))
+    shifters_on = orca.get_injectable("cost_shifters")["calibration"].get("apply_non_residential", True)
+    print("  [nonres] least-loss pass %s; business cost shifters %s"
+          % ("on" if least_loss else "off", "on" if shifters_on else "off"))
+    least_loss_total = 0
+
     skipped_no_target = 0
     skipped_no_stock = 0
     diag = []  # one row per city x group, written to diagnostics/nonres_developer_city.csv
@@ -5349,6 +5366,10 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
 
             # run nonres developer step
             rec = []
+            # the profit pass keeps only profitable proposals in the city table: keep the full
+            # table for the least-loss pass
+            feas_name = "feasibility_city_%d" % cityid
+            full_city = orca.get_table(feas_name).to_frame() if least_loss else None
             spaces_added, parcels_idx_to_update = run_developer(
                 target_units,
                 "city_%d" % cityid,
@@ -5365,6 +5386,39 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
             )
             picked += [r.assign(year=year, city_id=cityid, group=group) for r in rec]
 
+            rest = target_units - int(spaces_added)
+            if least_loss and rest > 0:
+                built_pids = pd.concat(rec).parcel_id if rec else []
+                orca.add_table(feas_name, full_city[~full_city.index.isin(built_pids)])
+                rec_ll = []
+                added_ll, pids_ll = run_developer(
+                    rest,
+                    "city_%d" % cityid,
+                    gdef["forms"],
+                    orca.get_table("buildings"),
+                    "job_spaces",
+                    parcels.parcel_size,
+                    parcels.ave_unit_size,
+                    parcels.total_job_spaces,
+                    "nonres_developer.yaml",
+                    add_more_columns_callback=add_extra_columns_nonres,
+                    # equal chance in the least-loss pool (the default weights need profit > 0)
+                    profit_to_prob_func=lambda d: pd.Series(1.0 / len(d), index=d.index),
+                    bldg_sqft_per_job=group_sqft_per_job,
+                    profit="unprofitable",
+                    record=rec_ll,
+                )
+                if rec_ll:
+                    # the least-loss pass keeps the full table: drop the built parcels for later groups
+                    ft = orca.get_table(feas_name).to_frame()
+                    orca.add_table(feas_name, ft[~ft.index.isin(pd.concat(rec_ll).parcel_id)])
+                    picked += [r.assign(year=year, city_id=cityid, group=group, pool="least_loss")
+                               for r in rec_ll]
+                spaces_added += added_ll
+                parcels_idx_to_update = list(parcels_idx_to_update) + list(pids_ll)
+                row["built_least_loss"] = int(added_ll)
+                least_loss_total += int(added_ll)
+
             _calculate_pct_undev(parcels, parcels_idx_to_update, year)
             row["built"] = int(spaces_added)
             row["skip"] = "" if spaces_added > 0 else "no_feasible"
@@ -5374,7 +5428,7 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                                 {"nonres_developer_city": pd.DataFrame(diag, columns=[
                                     "year", "city_id", "form", "skip", "target_vacancy", "jobs",
                                     "spaces", "vacancy", "demolished_spaces", "target_spaces",
-                                    "requested", "built"]),
+                                    "requested", "built", "built_least_loss"]),
                                  "nonres_selected_proposals": pd.concat(picked) if picked else pd.DataFrame()})
     if skipped_no_target:
         print("  [nonres] %d city x group combinations had no target "
@@ -5383,6 +5437,8 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
     if skipped_no_stock:
         print("  [nonres] %d city x group combinations skipped: no existing job spaces"
               % skipped_no_stock)
+    if least_loss:
+        print("  [nonres] %d: least-loss pass built %d job spaces" % (year, least_loss_total))
 
     sync_parcel_improvement_values()
 

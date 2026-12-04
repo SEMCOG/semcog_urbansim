@@ -11,3 +11,10 @@ residential: False
 keep_suboptimal: True
 
 noise_scale: 100000
+
+# Least-loss pass (Dec 2026): the space the profitable proposals leave unbuilt is built from the
+# loss-making proposals with the least loss per sqft (a pool of about 3x the remaining target,
+# equal chance in the pool). The amount follows the vacancy target; profit only picks the sites.
+# Reason: base roll values of 2015-24 business buildings are 29-72% of the pro forma costs.
+least_loss:
+  enabled: false
