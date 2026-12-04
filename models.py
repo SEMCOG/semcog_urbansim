@@ -5262,10 +5262,14 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
         nonres_floor = pd.Series(vacancy_floor.floor_rate(base_tgt, vf["share_of_base"]),
                                  index=base_tgt.index)
         btype_group = {bt: grp for grp, gdef in groups.items() for bt in gdef["btypes"]}
+        # rebuild share (default 0): part of the scored business demolition the developer
+        # may build again (reviews/nonres_small_mcd_1203/ab_screen.py, 2026-12-03)
+        rebuild_share = float(vf.get("nonres_rebuild_share", 0.0) or 0.0)
+        print("  [nonres] rebuild share of scored demolition %.2f" % rebuild_share)
         demo_spaces = (vacancy_floor.demolished_job_spaces(
             orca.get_table("dropped_buildings").to_frame(
                 ["step", "city_id", "building_type_id", "non_residential_sqft"]),
-            sqft_per_job, btype_group) if orca.is_table("dropped_buildings")
+            sqft_per_job, btype_group, rebuild_share) if orca.is_table("dropped_buildings")
             else pd.Series(dtype=float))
 
     skipped_no_target = 0

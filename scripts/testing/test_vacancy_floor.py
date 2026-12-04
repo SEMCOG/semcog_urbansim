@@ -53,6 +53,19 @@ def test_demolished_space_counts_demolition_steps_only():
     assert js.to_dict() == {(1, "retail"): 10.0, (2, "office"): 10.0}
 
 
+def test_rebuild_share_counts_part_of_scored_demolition_only():
+    # scheduled 5,000 sqft retail (10 spaces) stays in full; scored 4,000 sqft office (10 spaces) counts 1 - 0.75
+    dropped = pd.DataFrame({
+        "step": ["scheduled_demolition_events", "scored_demolition_events", "scored_demolition_events"],
+        "city_id": [1, 2, 1], "residential_units": [0, 0, 0],
+        "building_type_id": [21, 23, 21], "non_residential_sqft": [5000.0, 4000.0, 2000.0]})
+    js = vf.demolished_job_spaces(dropped, pd.Series({21: 500.0, 23: 400.0}),
+                                  {21: "retail", 23: "office"}, rebuild_share=0.75)
+    assert js.to_dict() == {(1, "retail"): 11.0, (2, "office"): 2.5}
+    # the target space then rises by the rebuilt part: 100 jobs, 40% target vacancy
+    assert vf.target_space(100, 0.4, js[(2, "office")], 0.0) == pytest.approx(100 / 0.6 - 2.5)
+
+
 def test_demolition_cap_stops_at_the_floor():
     # 4,746 units, 260 vacant (5.5%), floor 10.15%: no unit may be removed
     assert demolition_stock.floor_cap(260, 4746, 0.1015) == 0

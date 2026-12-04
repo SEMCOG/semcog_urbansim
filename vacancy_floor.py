@@ -39,16 +39,19 @@ def demolished_units(dropped):
     return d.groupby("city_id")["residential_units"].sum()
 
 
-def demolished_job_spaces(dropped, sqft_per_job, btype_group):
+def demolished_job_spaces(dropped, sqft_per_job, btype_group, rebuild_share=0.0):
     """Job spaces removed by demolition per (city_id, form group).
 
     Job spaces = non_residential_sqft / sqft per job of the building type
     (dropped_buildings has no job_spaces for scheduled events).
     btype_group: building_type_id -> form group.
+    rebuild_share: part of the scored demolition the developer may build again; only
+    (1 - rebuild_share) of it is counted. Scheduled demolition is always counted in full.
     """
     d = dropped[dropped["step"].isin(DEMOLITION_STEPS) & (dropped["non_residential_sqft"] > 0)]
     spaces = (d["non_residential_sqft"] / d["building_type_id"].map(sqft_per_job)).replace(
         [np.inf, -np.inf], np.nan).fillna(0)
+    spaces = spaces.where(d["step"] != "scored_demolition_events", spaces * (1.0 - rebuild_share))
     group = d["building_type_id"].map(btype_group)
     return spaces.groupby([d["city_id"], group]).sum()
 
