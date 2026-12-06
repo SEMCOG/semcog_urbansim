@@ -17,4 +17,6 @@ noise_scale: 100000
 # equal chance in the pool). The amount follows the vacancy target; profit only picks the sites.
 # Reason: base roll values of 2015-24 business buildings are 29-72% of the pro forma costs.
 least_loss:
-  enabled: true   # adopted 2026-12-04 (run5202)
+  # off 2026-12-06: in run5205 it built 14,433 small buildings (median 1,374 sqft), 91% without jobs
+  # (reviews/elcm_impute_1206/least_loss_check.txt)
+  enabled: false
