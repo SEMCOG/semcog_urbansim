@@ -19,6 +19,8 @@ Out of scope (left as-is): the alternate estimation / test / notebook scripts
 """
 import hashlib
 import os
+import shutil
+import time
 from pathlib import Path
 
 import utils
@@ -119,6 +121,70 @@ MODEL_RUNS_DIR = _p(
     f"{_LOCAL}/model_runs",
     "/mnt/hgfs/urbansim/RDF2055/model_runs",
 )
+
+
+# ---------------------------------------------------------------------------
+# Local cache of the inputs on the network share (use_local_cache)
+# ---------------------------------------------------------------------------
+NETWORK_ROOT = "/mnt/hgfs/urbansim"
+LOCAL_CACHE = os.environ.get("SEMCOG_CACHE_DIR", "/root/.cache/semcog_inputs")
+CACHED_INPUTS = ("BASE_HDF", "REPM_MODEL_DIR", "ACCESS_INDICATORS_H5", "NETWORKS_2050_H5")
+ALWAYS_COPY = ("REPM_MODEL_DIR",)
+
+
+def _copy_file(src, dst, force):
+    """Copy src to dst unless dst has the same size and mtime (always when force).
+    Written to a temp file and renamed into place. Returns True if copied."""
+    s = os.stat(src)
+    if not force and os.path.exists(dst):
+        d = os.stat(dst)
+        if d.st_size == s.st_size and abs(d.st_mtime - s.st_mtime) < 1e-3:
+            return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = "%s.tmp%d" % (dst, os.getpid())
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+    return True
+
+
+def _sync(src, dst, force):
+    """Make dst a copy of the file or directory src; files in dst that src does
+    not have are deleted. Returns the number of files copied."""
+    if os.path.isfile(src):
+        return int(_copy_file(src, dst, force))
+    keep, n = set(), 0
+    for root, _, files in os.walk(src):
+        for f in files:
+            rel = os.path.relpath(os.path.join(root, f), src)
+            keep.add(rel)
+            n += _copy_file(os.path.join(src, rel), os.path.join(dst, rel), force)
+    for root, dirs, files in os.walk(dst, topdown=False):
+        for f in files:
+            if os.path.relpath(os.path.join(root, f), dst) not in keep:
+                os.remove(os.path.join(root, f))
+        for d in dirs:
+            if not os.listdir(os.path.join(root, d)):
+                os.rmdir(os.path.join(root, d))
+    return n
+
+
+def use_local_cache():
+    """Copy the CACHED_INPUTS that resolve to NETWORK_ROOT into LOCAL_CACHE (same
+    relative path) and point this module's paths at the copies. ALWAYS_COPY inputs
+    are copied in full; the others when size or mtime differ. A source that cannot
+    be read is an error."""
+    g = globals()
+    for name in CACHED_INPUTS:
+        src = g[name]
+        if not src.startswith(NETWORK_ROOT + "/"):
+            continue
+        if not os.path.exists(src):
+            raise FileNotFoundError("%s not readable on the network share: %s" % (name, src))
+        dst = os.path.join(LOCAL_CACHE, os.path.relpath(src, "/"))
+        t = time.time()
+        n = _sync(src, dst, force=name in ALWAYS_COPY)
+        g[name] = dst
+        print("[input cache] %s: %d files copied in %.0fs -> %s" % (name, n, time.time() - t, dst))
 
 
 # These pairs are checked on demand rather than at every simulation startup.

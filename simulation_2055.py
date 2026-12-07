@@ -6,6 +6,9 @@ import pandas as pd
 import utils
 import input_paths
 
+# inputs on the network share are read from a local copy
+input_paths.use_local_cache()
+
 # ===============
 ## Config
 # ===============
