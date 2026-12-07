@@ -94,14 +94,14 @@ models:
             factor: 20.0
             # years after year_built the lift applies; 0 = for the whole run
             max_age: 30
-        # New-building job stock (non-home-based ELCM; on since 2026-11-30, false = old behavior). A building
+        # New-building job stock (non-home-based ELCM; false = old behavior). A building
         # built after the base year is scored with the job stock of an occupied building of its
         # type in its large area (median occupancy, sector mix), faded over decay_years; only the
         # scored features change, not the slot capacity (lcm_utils.impute_new_building_stock).
         # compare: also score the same slots without it and append the result to log_csv
         # (default <runs dir>/elcm_impute_compare.csv).
         new_building_features:
-            enabled: true
+            enabled: false
             decay_years: 15
             compare: false
             log_csv:
