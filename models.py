@@ -21,6 +21,7 @@ from forecast_estimation.utils import load_taz_vars_from_orca
 
 import assumptions
 import checkpoint_targets
+import resume_state
 import demolition_stock
 import phasing
 import res_capacity
@@ -133,7 +134,8 @@ for name, model in list(emp_location_choice_models.items()):
         name, 
         alt_capacity=model_configs['elcm']['vacant_variable'], 
         elcm_calibration_config=model_configs['elcm']['calibration'],
-        elcm_event_boost_config=model_configs['elcm'].get('event_boost')
+        impute_config=model_configs['elcm'].get('new_building_features'),
+        elcm_event_boost_config=model_configs['elcm'].get('event_boost'),
     )
 
 
@@ -194,6 +196,16 @@ def _orca_cache_footprint():
         return n, b / 1024 ** 3
     except Exception:
         return 0, 0.0
+
+
+@orca.step()
+def check_stop_file(year):
+    """First step of each year: stop before this year when <run h5 without .h5>.STOP exists
+    (resume_state.check_stop); the run can then resume from the year before (SEMCOG_RESUME)."""
+    msg = resume_state.check_stop(year)
+    if msg:
+        utils.run_log(msg)
+        raise SystemExit(msg)
 
 
 @orca.step()
@@ -494,6 +506,14 @@ def init_taz_hlcm_trend_by_year():
     df_cur = load_taz_vars_from_orca()
     taz_sim_trend_by_year[str(orca.get_injectable("base_year"))] = df_cur
     print('Finishing loading TAZ vars from orca...')
+    # a resumed run holds the checkpoint year in memory: take the base year and the
+    # simulated years from the checkpoint (resume_state.py), and keep them in this run's h5
+    saved = resume_state.taz_trend_years()
+    if saved:
+        taz_sim_trend_by_year.update(saved)
+        print('TAZ trend years from the checkpoint:', sorted(saved))
+    for yr in sorted(saved) or [str(orca.get_injectable("base_year"))]:
+        resume_state.save_taz_trend(yr, taz_sim_trend_by_year[yr])
 
     # add to injectable
     orca.add_injectable('taz_sim_trend_by_year', taz_sim_trend_by_year)
@@ -535,9 +555,28 @@ def init_taz_hlcm_trend_by_year():
             hh_df = hh.to_frame([val, 'tract_id'])
             cnt = hh_df.loc[hh_df[val] == 1, 'tract_id'].value_counts()
             result["tract_hh_type_ratio_%s" % val] = (cnt / total_hh).fillna(0).clip(0, 1)
+    # household size classes per tract (lcm_utils size match: which placed household gets
+    # which picked slot, models.hlcm.calibration.size_match)
+    sz = hh.to_frame(['persons', 'tract_id', 'large_area_id'])
+    sz['size_class'] = lcm_utils.size_class(sz.persons)
+    for c in lcm_utils.SIZE_CLASSES:
+        cnt = sz.loc[sz.size_class == c, 'tract_id'].value_counts()
+        result["tract_size_ratio_%s" % c] = (cnt / total_hh).fillna(0).clip(0, 1)
     # base-year households per tract, the denominator of every ratio above: the
     # calibrator needs it to tell a thin cell from a drifting one
     result["tract_hh_total"] = total_hh
+    # base-year share of each joint segment in each large area: the reference of the HLCM
+    # pattern prior (models.hlcm.calibration.pattern_prior); index (large_area_id, segment var)
+    la_share = {}
+    for hh_types in hh_segments:
+        hh_df = hh.to_frame(list(hh_types) + ['large_area_id'])
+        mask = pd.Series(np.logical_and.reduce([hh_df[t] == 1 for t in hh_types]), index=hh_df.index)
+        for la, v in mask.groupby(hh_df['large_area_id']).mean().items():
+            la_share[(int(la), "tract_hh_type_ratio_%s" % "_".join(hh_types))] = float(v)
+    for c in lcm_utils.SIZE_CLASSES:
+        for la, v in (sz.size_class == c).groupby(sz.large_area_id).mean().items():
+            la_share[(int(la), "tract_size_ratio_%s" % c)] = float(v)
+    orca.add_injectable('hlcm_la_segment_base_shares', pd.Series(la_share, dtype='float64'))
     # Combine into DataFrame with TAZ as index
     tract_hh_type_base_ratios = pd.DataFrame(result).fillna(0)
     # Ensure tract_id is index
@@ -556,6 +595,11 @@ def init_taz_hlcm_trend_by_year():
             orca.add_table(k, saved[k])
         for k in checkpoint_targets.INJECTABLES:
             orca.add_injectable(k, saved[k])
+        for k in checkpoint_targets.OPTIONAL:
+            if saved.get(k) is not None:
+                orca.add_injectable(k, saved[k])
+            else:
+                print("WARNING: checkpoint has no %s; it is rebuilt from the checkpoint year" % k)
         print("Base-year targets from the checkpoint: %s" % ", ".join(checkpoint_targets.NAMES))
     elif resumed:
         print("WARNING: checkpoint has no /%s; the HLCM tract calibrator, fill prior and ELCM "
@@ -565,7 +609,8 @@ def init_taz_hlcm_trend_by_year():
     if orca.is_injectable("run_h5") and (orca.is_injectable("checkpoint_base_targets") or not resumed):
         checkpoint_targets.save(orca.get_injectable("run_h5"), {
             k: (orca.get_table(k).to_frame() if k in checkpoint_targets.TABLES
-                else orca.get_injectable(k)) for k in checkpoint_targets.NAMES})
+                else orca.get_injectable(k))
+            for k in checkpoint_targets.NAMES + checkpoint_targets.OPTIONAL})
 
 
 # fill prior: how base-year households sort into recently built housing units
@@ -659,6 +704,7 @@ def update_taz_hlcm_trend(year, households, buildings):
 
     # update taz_sim_trend_by_year
     taz_sim_trend_by_year[str(year)] = df_cur
+    resume_state.save_taz_trend(year, df_cur)
     orca.add_injectable('taz_sim_trend_by_year', taz_sim_trend_by_year)
 
     # load building_id to zone_id mapping
@@ -3300,14 +3346,37 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
                 _res_b = b_stock[(b_stock.residential_units > 0) & ~la_b.isin(sp["detroit_la_ids"])]
                 _units = _res_b.groupby("city_id")["residential_units"].sum()
                 _hh = _res_b.groupby("city_id")["households"].sum()
-                _tv = target_res_vacancies_mcd.to_frame()[str(year)]
+                # band: the excess is counted above target + excess_margin (default 0)
+                _margin = float(_vr.get("excess_margin", 0) or 0)
+                _tv = target_res_vacancies_mcd.to_frame()[str(year)] + _margin
                 _et = demolition_stock.excess_vacancy_targets(
                     demolition_stock.vacancy_targets(b_stock, la_b, sp, 1.0), _units, _hh, _tv,
                     float(_vr["excess_share"]) * rate_mult)
                 _et = _et.reindex(index=demolition_rates.index, columns=_res_cats, fill_value=0.0)
-                print("  [demolition] excess-vacancy target %.0f units (share %.2f)" % (
-                    _et.sum().sum(), float(_vr["excess_share"])))
+                _raw = _et.sum(axis=1)
+                _normal = demolition_rates[_res_cats].sum(axis=1)
+                # cap: the excess part of a city at most multiple x max(2021-2024 units a year,
+                # min_units) (default off); the normal targets are not capped
+                _cap_cfg = _vr.get("excess_cap", {}) or {}
+                _cap = _missing = pd.Series(np.nan, index=_et.index)
+                if _cap_cfg.get("enabled", False):
+                    _et, _cap, _missing = demolition_stock.cap_excess(
+                        _et, demolition_stock.residential_history(demolition_stock_rates.to_frame()),
+                        float(_cap_cfg["multiple"]), float(_cap_cfg["min_units"]))
+                print("  [demolition] excess-vacancy target %.0f units (share %.2f, margin %.3f), "
+                      "after cap %.0f" % (_raw.sum(), float(_vr["excess_share"]), _margin, _et.sum().sum()))
                 demolition_rates[_res_cats] = np.maximum(demolition_rates[_res_cats], _et)
+                # per-city parts, before the vacancy floor (actual removals: volume log)
+                _xl = pd.DataFrame({"year": year, "normal_target": _normal, "excess_raw": _raw,
+                                    "cap": _cap, "history_missing": _missing,
+                                    "excess_capped": _et.sum(axis=1),
+                                    "final_target": demolition_rates[_res_cats].sum(axis=1)})
+                _xl = _xl[(_xl.excess_raw > 0) | (_xl.normal_target > 0)]
+                _run = (os.path.basename(orca.get_injectable("data_out_dir"))
+                        if orca.is_injectable("data_out_dir") else "test")
+                _xp = os.path.join("runs", "simulate_logs", f"demolition_excess_{_run}.csv")
+                os.makedirs(os.path.dirname(_xp), exist_ok=True)
+                _xl.rename_axis("city_id").to_csv(_xp, mode="a", header=not os.path.exists(_xp))
             print("  [demolition] vacancy response: residential target %.0f -> %.0f units" % (
                 _before, demolition_rates[_res_cats].sum().sum()))
     else:
@@ -3356,8 +3425,10 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
 
     # Step-by-step volume per stratum, to find which rule limits demolition
     volume_log = []
+    space_trimmed = []  # buildings per city taken out of the selection by the job-space budget
 
-    def sample(targets, type_b, accounting, score_col, category):
+    def sample(targets, type_b, accounting, score_col, category, space_cap=None, space_btypes=()):
+        # space_cap: job spaces per city the selection may remove (business target floor)
         for city_id, target in targets[targets > 0].items():
             rel_b = type_b[type_b.city_id == city_id]
             if stock_mode:
@@ -3387,13 +3458,38 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
                 chosen = rng.choice(len(rel_b), size=size, replace=False, p=w_arr)
                 sampled = rel_b.iloc[chosen]
                 sampled = sampled[sampled[accounting].cumsum() <= int(limit)]
+                if space_cap is not None and city_id in space_cap.index:
+                    n = len(sampled)
+                    sampled = vacancy_floor.trim_to_space_cap(sampled, space_cap[city_id], space_btypes)
+                    space_trimmed.append(n - len(sampled))
                 row["demolished"] = sampled[accounting].sum()
                 buildings_idx.append(sampled)
 
     nonres_ok = allowed_b & eligible
+    _space_cap, _btype_group = None, {}
     if stock_mode:
         # Detroit mixed-use buildings with households are not demolished either
         nonres_ok &= ~la_b.isin(sp["detroit_la_ids"]) | (b["b_total_households"] == 0)
+        # Business target floor (default off): scored business demolition stops where the city's
+        # job-space vacancy would fall below its target vacancy of the year minus a tolerance
+        # (reviews/joint_supply_1201/nonres_floor_screen.py, 2026-12-01).
+        _ntf = (cfg.get("vacancy_floor", {}) or {}).get("nonres_target_floor", {}) or {}
+        if _ntf.get("enabled", False):
+            _groups = {grp: v for grp, v in orca.get_injectable("btype_form_map").items() if grp != "residential"}
+            _btype_group = {bt: grp for grp, gdef in _groups.items() for bt in gdef["btypes"]}
+            _j = jobs.to_frame(["building_id", "home_based_status"])
+            _nonhome = _j[_j.home_based_status == 0].building_id.value_counts()
+            _tgt = orca.get_table("target_nonres_vacancies_mcd").to_frame()[str(year)].astype(float)
+            _cap = vacancy_floor.nonres_target_floor_cap(
+                b, _nonhome, _tgt, _btype_group, float(_ntf.get("tolerance", 0.0)))
+            # sqft: approximate volume target; job spaces: exact budget on the selected buildings
+            _space_cap = _cap["job_spaces"]
+            _before = demolition_rates["typenonsqft"].sum()
+            _capped = np.minimum(demolition_rates["typenonsqft"],
+                                 _cap["sqft"].reindex(demolition_rates.index).fillna(np.inf))
+            demolition_rates["typenonsqft"] = _capped
+            print("  [demolition] business target floor (tolerance %.3f): target %.0f -> %.0f sqft"
+                  % (float(_ntf.get("tolerance", 0.0)), _before, _capped.sum()))
     nonres_eligible = b.loc[nonres_ok]
     sample(
         demolition_rates.typenonsqft,
@@ -3401,7 +3497,12 @@ def scored_demolition_events(buildings, parcels, households, jobs, year, demolit
         "non_residential_sqft",
         "nonres_score",
         "typenonsqft",
+        space_cap=_space_cap,
+        space_btypes=list(_btype_group),
     )
+    if _space_cap is not None:
+        print("  [demolition] business target floor: job-space budget removed %d buildings from the "
+              "selection in %d cities" % (sum(space_trimmed), sum(n > 0 for n in space_trimmed)))
     res_ok = allowed_b & eligible & (b.non_residential_sqft == 0)
     if stock_mode:
         # In Detroit only fully vacant pool buildings: demolition moves no households
@@ -3524,9 +3625,10 @@ def cost_shifter_callback(self, form, df, costs):
     cost_year = orca.get_injectable("construction_cost_year")
     to_year = yr if orca.get_injectable("remi_price_growth") else orca.get_injectable("remi_base_year")
     costs = costs * pce_ratios.get(to_year, 1.0) / pce_ratios[cost_year]
-    if form in orca.get_injectable("res_forms"):
-        return costs
     shifter_cfg = orca.get_injectable("cost_shifters")["calibration"]
+    # housing: no shifters (Apr 2026); business: switch, the city shifters date from 2017-2023
+    if form in orca.get_injectable("res_forms") or not shifter_cfg.get("apply_non_residential", True):
+        return costs
     geography = shifter_cfg["calibration_geography_id"]
     shifters = shifter_cfg["proforma_cost_shifters"]["non_residential"]
     for geo, geo_df in df.reset_index().groupby(geography):
@@ -4194,10 +4296,16 @@ def city_excess_momentum(year, snapshot, city_to_la, fade):
     area's change per year, so it sums to 0 in each large area. Later years
     return excess * fade ** (year - (first year - 1)); the simulated households
     never renew it, so a city's own simulated growth cannot feed its demand.
-    A run resumed from a checkpoint sets it from the checkpoint snapshot.
+    A resumed run reads the first run's state from the checkpoint (resume_state.py); a
+    checkpoint without it sets the state from the checkpoint snapshot.
     """
     state = (orca.get_injectable("city_excess_momentum")
              if orca.is_injectable("city_excess_momentum") else None)
+    if state is None:
+        state = resume_state.momentum()  # a resumed run continues the first run's
+        if state is not None:
+            orca.add_injectable("city_excess_momentum", state)
+            resume_state.save_momentum(state)
     if state is None:
         hh_2020 = pd.read_csv(
             os.path.join(misc.configs_dir(), "households_by_city_2020.csv"), index_col="city_id"
@@ -4209,6 +4317,7 @@ def city_excess_momentum(year, snapshot, city_to_la, fade):
         excess = (snapshot - hh_2020) / span - share * la.map(la_change)
         state = (year - 1, excess.fillna(0.0))
         orca.add_injectable("city_excess_momentum", state)
+        resume_state.save_momentum(state)
     origin, excess = state
     return excess.reindex(snapshot.index, fill_value=0.0) * fade ** (year - origin)
 
@@ -4533,16 +4642,23 @@ def run_developer(
         if exclude_parcels:
             f = f[~f.index.isin(list(exclude_parcels))]
         f = f[f["max_profit"] > 0] if profit == "profitable" else f[f["max_profit"] <= 0]
-        # net units as in Developer.pick
-        f = f.assign(_net=res_capacity.net_units(f, dev.ave_unit_size, dev.current_units,
-                                                 dev.min_unit_size))
+        # net units as in Developer.pick (job spaces for the non-residential developer)
+        if supply_fname == "job_spaces":
+            net = ((f["non_residential_sqft"].values / dev.bldg_sqft_per_job).round()
+                   - dev.current_units.reindex(f.index).values)
+        else:
+            net = res_capacity.net_units(f, dev.ave_unit_size, dev.current_units,
+                                         dev.min_unit_size)
+        f = f.assign(_net=net)
         _funnel_step(fun, "form_unused_profit", f)
         for form, n in (min_units_by_form or {}).items():
             if "form" in f.columns:
                 f = f[(f["form"] != form) | (f["_net"] >= n)]
         _funnel_step(fun, "min_units", f)
         # phased parcels: no project larger than the land phase, none below the type's minimum
-        f = f[_land_phase_ok(f, f["_net"].values, dev.parcel_size)]
+        # (the phase rules are in housing units)
+        if supply_fname != "job_spaces":
+            f = f[_land_phase_ok(f, f["_net"].values, dev.parcel_size)]
         _funnel_step(fun, "land_phase", f)
         if profit == "unprofitable" or size_limit:
             # no proposal larger than the target of the call (+ the overshoot tolerance):
@@ -5116,6 +5232,38 @@ def residential_developer(
     sync_parcel_improvement_values()
 
 
+def _nonres_group_passes(develop, target_units, feas_name, least_loss):
+    """Developer passes for one city x business form group.
+
+    develop(target, record, **kw): run_developer for the group. The profit pass (no profit
+    argument) leaves only the profitable proposals in the city table feas_name. With
+    least_loss, the full table minus the parcels built in this group goes back to orca after
+    the profit pass, also when that pass filled the target, so the later groups of the city
+    keep their loss-making proposals. The least-loss pass then builds the rest of the target
+    from the proposals with the least loss per sqft.
+    Returns (spaces added, parcels to update, profit picks, least-loss picks,
+    least-loss spaces or None when the least-loss pass did not run).
+    """
+    full_city = orca.get_table(feas_name).to_frame() if least_loss else None
+    rec, rec_ll, added_ll, pids_ll = [], [], None, []
+    spaces_added, pids = develop(target_units, rec)
+    if least_loss:
+        built = pd.concat(rec).parcel_id if rec else []
+        orca.add_table(feas_name, full_city[~full_city.index.isin(built)])
+        rest = target_units - int(spaces_added)
+        if rest > 0:
+            added_ll, pids_ll = develop(
+                rest, rec_ll, profit="unprofitable",
+                # equal chance in the least-loss pool (the default weights need profit > 0)
+                profit_to_prob_func=lambda d: pd.Series(1.0 / len(d), index=d.index))
+            if rec_ll:
+                # run_developer keeps built parcels in the table when profit is set: drop them
+                ft = orca.get_table(feas_name).to_frame()
+                orca.add_table(feas_name, ft[~ft.index.isin(pd.concat(rec_ll).parcel_id)])
+    total = spaces_added + (added_ll or 0)
+    return total, list(pids) + list(pids_ll), rec, rec_ll, added_ll
+
+
 @orca.step()
 def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                               btype_form_map, building_sqft_per_job):
@@ -5177,11 +5325,25 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
         nonres_floor = pd.Series(vacancy_floor.floor_rate(base_tgt, vf["share_of_base"]),
                                  index=base_tgt.index)
         btype_group = {bt: grp for grp, gdef in groups.items() for bt in gdef["btypes"]}
+        # rebuild share (default 0): part of the scored business demolition the developer
+        # may build again (reviews/nonres_small_mcd_1203/ab_screen.py, 2026-12-03)
+        rebuild_share = float(vf.get("nonres_rebuild_share", 0.0) or 0.0)
+        print("  [nonres] rebuild share of scored demolition %.2f" % rebuild_share)
         demo_spaces = (vacancy_floor.demolished_job_spaces(
             orca.get_table("dropped_buildings").to_frame(
                 ["step", "city_id", "building_type_id", "non_residential_sqft"]),
-            sqft_per_job, btype_group) if orca.is_table("dropped_buildings")
+            sqft_per_job, btype_group, rebuild_share) if orca.is_table("dropped_buildings")
             else pd.Series(dtype=float))
+
+    # least-loss pass: the space the profitable proposals leave unbuilt comes from the
+    # least-loss proposals (the amount follows the vacancy target, profit picks the sites)
+    with open(os.path.join(misc.configs_dir(), "nonres_developer.yaml")) as f:
+        least_loss = bool((yaml.load(f, Loader=yaml.FullLoader).get("least_loss") or {})
+                          .get("enabled", False))
+    shifters_on = orca.get_injectable("cost_shifters")["calibration"].get("apply_non_residential", True)
+    print("  [nonres] least-loss pass %s; business cost shifters %s"
+          % ("on" if least_loss else "off", "on" if shifters_on else "off"))
+    least_loss_total = 0
 
     skipped_no_target = 0
     skipped_no_stock = 0
@@ -5257,23 +5419,32 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                 if ok.any() and (gs[ok] / rates[ok]).sum() > 0 else None
             )
 
-            # run nonres developer step
-            rec = []
-            spaces_added, parcels_idx_to_update = run_developer(
-                target_units,
-                "city_%d" % cityid,
-                gdef["forms"],
-                orca.get_table("buildings"),
-                "job_spaces",
-                parcels.parcel_size,
-                parcels.ave_unit_size,
-                parcels.total_job_spaces,
-                "nonres_developer.yaml",
-                add_more_columns_callback=add_extra_columns_nonres,
-                bldg_sqft_per_job=group_sqft_per_job,
-                record=rec,
-            )
+            # run nonres developer step: profit pass, then (least_loss) the least-loss pass
+            def develop(target, record, **kw):
+                return run_developer(
+                    target,
+                    "city_%d" % cityid,
+                    gdef["forms"],
+                    orca.get_table("buildings"),
+                    "job_spaces",
+                    parcels.parcel_size,
+                    parcels.ave_unit_size,
+                    parcels.total_job_spaces,
+                    "nonres_developer.yaml",
+                    add_more_columns_callback=add_extra_columns_nonres,
+                    bldg_sqft_per_job=group_sqft_per_job,
+                    record=record,
+                    **kw,
+                )
+
+            spaces_added, parcels_idx_to_update, rec, rec_ll, added_ll = _nonres_group_passes(
+                develop, target_units, "feasibility_city_%d" % cityid, least_loss)
             picked += [r.assign(year=year, city_id=cityid, group=group) for r in rec]
+            picked += [r.assign(year=year, city_id=cityid, group=group, pool="least_loss")
+                       for r in rec_ll]
+            if added_ll is not None:
+                row["built_least_loss"] = int(added_ll)
+                least_loss_total += int(added_ll)
 
             _calculate_pct_undev(parcels, parcels_idx_to_update, year)
             row["built"] = int(spaces_added)
@@ -5284,7 +5455,7 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
                                 {"nonres_developer_city": pd.DataFrame(diag, columns=[
                                     "year", "city_id", "form", "skip", "target_vacancy", "jobs",
                                     "spaces", "vacancy", "demolished_spaces", "target_spaces",
-                                    "requested", "built"]),
+                                    "requested", "built", "built_least_loss"]),
                                  "nonres_selected_proposals": pd.concat(picked) if picked else pd.DataFrame()})
     if skipped_no_target:
         print("  [nonres] %d city x group combinations had no target "
@@ -5293,6 +5464,8 @@ def non_residential_developer(jobs, parcels, target_nonres_vacancies_mcd,
     if skipped_no_stock:
         print("  [nonres] %d city x group combinations skipped: no existing job spaces"
               % skipped_no_stock)
+    if least_loss:
+        print("  [nonres] %d: least-loss pass built %d job spaces" % (year, least_loss_total))
 
     sync_parcel_improvement_values()
 

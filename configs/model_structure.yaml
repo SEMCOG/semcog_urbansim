@@ -12,7 +12,10 @@ models:
             strength: 2.5 # log-scale gain on the target; 0 disables
             clip: [0.5, 2.0]
             # score: add ln(w) to each slot's key | stratified: set per-tract slot counts
-            method: score
+            method: stratified
+            # stratified only: true applies clip and strength to the tract weights of the
+            # counts, as the score path does; false = old behavior (effective strength ~1)
+            stratified_strength: false
             # floor (use lower bound if weight not found) | neutral (1)
             zero_base_share: neutral
             # weight units built during the run by the base-year mix of comparable new stock
@@ -26,7 +29,7 @@ models:
             # MCD weight from its vacancy over its own target, centered on the large
             # area's unit-weighted mean; strength 0 disables
             mcd_vacancy:
-                strength: 0.5
+                strength: 0.0
                 clip: [0.5, 2.0]
             # per-dimension holds on one category's marginal; clip/shrink_k default to
             # the joint weight's. A value is a strength, or a block of its own.
@@ -37,6 +40,45 @@ models:
                     income: 0
                     children: 0
                     senior: 0
+            # city factors (net-change calibration): csv in configs (city_id, factor,
+            # hlcm_model) made by scripts/estimation/make_city_factors.py for one HLCM
+            # model set; empty = no factors. A warning shows when hlcm_model differs from
+            # the HLCM model folder of the run. hlcm_city_factors.csv = it3 for models_26Nov09:
+            # yearly columns f2026-f2055 toward the reviewed city household targets (it2 from
+            # run5195 x the yearly feedback m of run5196; 1.0 for units under 500 households;
+            # tested in run5197/run5198 with the city target feedback on, 2026-11-28).
+            city_factors: hlcm_city_factors.csv
+            # fade of the city factors after start_year: factor ** exp(-(year - start_year)
+            # / years), so a city's recent trend weakens over time; years 0 = off
+            city_factor_fade:
+                start_year: 2030
+                years: 0
+            # yearly feedback toward the city household targets (lcm_utils._city_target_feedback):
+            # csv in configs (city_id, unit_id, t<year>); beta = placement response to the factor;
+            # drift inside +-tolerance x households is left to the model; empty targets = off.
+            # hlcm_city_targets.csv: 265 target units, t2025-t2055, from the City Household
+            # Targets review (smoothed for simulation) + the Memphis 2027 event households.
+            city_target_feedback:
+                targets: hlcm_city_targets.csv
+                beta: 0.65
+                gain: 1.0
+                tolerance: 0.005
+                clip: [0.5, 2.0]
+                min_households: 500
+            # tract pattern prior (lcm_utils._hlcm_pattern_prior): the calibrator target x
+            # clip(tract base share / large-area base share of the segment, 0.5, 2) ** beta;
+            # keeps the base-year differences between tracts. run5175: on, beta 1.0.
+            pattern_prior:
+                enabled: true
+                beta: 1.0
+            # household size match (lcm_utils._hlcm_size_match): which placed household
+            # gets which picked slot, so large households go more often to tracts where
+            # they were common in the base year; tract and city counts do not change
+            size_match:
+                enabled: true
+                beta: 2.0
+                clip: [0.5, 2.0]
+                shrink_k: 5
 
     elcm: 
         model_type: location_choice
@@ -45,11 +87,24 @@ models:
         alternatives_name: buildings
         supply_variable: job_spaces
         vacant_variable: vacant_job_spaces
-        # lift scheduled-event non-residential space in the job choice; 1.0 disables
+        # lift scheduled-event non-residential space in the job choice; 1.0 disables.
+        # 20 with max_age 30 = the forecast_2055 value (#133); about 90% of the new non-res
+        # space 2026-30 is events
         event_boost:
             factor: 20.0
             # years after year_built the lift applies; 0 = for the whole run
             max_age: 30
+        # New-building job stock (non-home-based ELCM; false = old behavior). A building
+        # built after the base year is scored with the job stock of an occupied building of its
+        # type in its large area (median occupancy, sector mix), faded over decay_years; only the
+        # scored features change, not the slot capacity (lcm_utils.impute_new_building_stock).
+        # compare: also score the same slots without it and append the result to log_csv
+        # (default <runs dir>/elcm_impute_compare.csv).
+        new_building_features:
+            enabled: false
+            decay_years: 15
+            compare: false
+            log_csv:
         calibration:
             enabled: false
 

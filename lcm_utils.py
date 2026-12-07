@@ -209,6 +209,77 @@ def pick_slots(scores, n, method='slot_sampling', seed=0, log_scores=None):
     return np.argpartition(keys, -n)[-n:]
 
 
+# Building job-stock features of the non-home-based ELCM. A building built after the base year
+# has none of them at first, and the models learned "0 jobs = not chosen" (all base jobs were
+# the choosers). See new_building_stock_profile / impute_new_building_stock.
+ELCM_STOCK_COLS = (["b_total_jobs", "jobs_non_home_based", "jobs_home_based", "vacant_job_spaces"]
+                   + ["bldg_jobs_sector_%d" % s for s in range(1, 19)])
+
+
+def new_building_stock_profile(alts, base_year, min_buildings=5):
+    """Occupied-building profile by building type, from buildings of the base year or older
+    with jobs: occupancy (median non-home jobs / job space), home-based jobs per non-home job,
+    and the sector shares of all jobs. A type with fewer than min_buildings occupied buildings
+    uses the profile of all types."""
+    sec = [c for c in alts.columns if c.startswith("bldg_jobs_sector_")]
+    occ = alts[(alts.year_built <= base_year) & (alts.job_spaces > 0)
+               & (alts.jobs_non_home_based > 0)]
+
+    def one(g):
+        nh = g.jobs_non_home_based.sum()
+        tot = g[sec].sum()
+        return pd.Series(dict(occupancy=float((g.jobs_non_home_based / g.job_spaces).clip(0, 1).median()),
+                              hb_per_nh=float(g.jobs_home_based.sum() / nh), n=len(g),
+                              **(tot / max(tot.sum(), 1)).to_dict()))
+    allp = one(occ)
+    prof = occ.groupby("building_type_id").apply(one) if len(occ) else pd.DataFrame(columns=allp.index)
+    prof = prof[prof.n >= min_buildings]
+    return prof, allp
+
+
+def impute_new_building_stock(X, alts, year, base_year, decay_years, profile):
+    """Give new buildings the job stock of an occupied building of their type.
+
+    X: features of the sampled slots, before scaling (index = building_id, repeats allowed).
+    alts: building rows with year_built, building_type_id, job_spaces and the stock columns.
+    A building built after base_year whose non-home jobs are below the imputed value gets
+    real + w * (imputed - real) on every stock column, w = 1 - age / decay_years (0..1), so the
+    boost fades over decay_years and never drops a building below its real stock. The blend is
+    linear and the same w applies to all columns, so the columns stay consistent
+    (sectors sum to b_total_jobs = home + non-home; vacant = job_spaces - b_total_jobs).
+    Only the scored features change, not the slot capacity. Returns (X, info)."""
+    prof, allp = profile
+    cols = [c for c in ELCM_STOCK_COLS if c in X.columns]
+    b = alts.loc[~alts.index.duplicated()]
+    new = b[(b.year_built > base_year) & (b.job_spaces > 0)]
+    if not len(new) or not cols:
+        return X, dict(buildings=0, slots=0, mean_w=0.0)
+    p = prof.reindex(new.building_type_id.values)
+    p.index = new.index
+    p = p.fillna(allp)  # types without a profile use the all-type profile
+    nh = p.occupancy * new.job_spaces
+    tot = nh * (1 + p.hb_per_nh)
+    imp = pd.DataFrame(index=new.index)
+    imp["jobs_non_home_based"] = nh
+    imp["jobs_home_based"] = tot - nh
+    imp["b_total_jobs"] = tot
+    imp["vacant_job_spaces"] = (new.job_spaces - tot).clip(lower=0)
+    for s in range(1, 19):
+        imp["bldg_jobs_sector_%d" % s] = tot * p["bldg_jobs_sector_%d" % s]
+    w = (1 - (year - new.year_built) / float(decay_years)).clip(0, 1)
+    w[new.jobs_non_home_based >= nh] = 0.0
+    w = w[w > 0]
+    if not len(w):
+        return X, dict(buildings=0, slots=0, mean_w=0.0)
+    rows = X.index.isin(w.index)
+    X = X.copy()
+    bid = X.index[rows]
+    for c in cols:
+        real = new.loc[bid, c].to_numpy(dtype=float)
+        X.loc[rows, c] = real + w.loc[bid].to_numpy() * (imp.loc[bid, c].to_numpy() - real)
+    return X, dict(buildings=int(len(w)), slots=int(rows.sum()), mean_w=float(w.mean()))
+
+
 def _elcm_calibrate(calibration, pred, utility, predict_X_df, final_alts_df,
                     la_id, job_sector, bld_age_var, taz_emp_ratio_var):
     """Apply the hand-tuned multipliers to a segment's scores.
@@ -296,7 +367,8 @@ def _elcm_event_boost(cfg, final_alts_df, predict_X_df, year):
 
 
 def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
-                             elcm_calibration_config=None, elcm_event_boost_config=None):
+                             elcm_calibration_config=None, elcm_event_boost_config=None,
+                             impute_config=None):
     @orca.step(model_name)
     def choice_model_simulate(emp_location_choice_models, job_btype_baseyear_prob_matrix):
         model = emp_location_choice_models[model_name]
@@ -346,6 +418,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
         bld_age_var = 'building_age'
         taz_emp_ratio_var = f'taz_empratio_{job_sector}'
         space_col = 'job_spaces'
+        impute_on = bool((impute_config or {}).get('enabled', False)) and not home_based
 
         _t_alts = time.perf_counter()
         alts_df = alts.to_frame(list(set(
@@ -353,6 +426,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
                                                 'stories', bld_age_var, taz_emp_ratio_var,
                                                 'residential_units', 'event_id', 'year_built',
                                                 'non_residential_sqft']
+            + (ELCM_STOCK_COLS if impute_on else [])
         )))
         print(f"[alts-timing] ELCM la{la_id} sec{job_sector} "
               f"alts_to_frame={(time.perf_counter() - _t_alts) * 1000:.0f}ms "
@@ -428,24 +502,36 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
         # expanded matrix before sampling)
         predict_X_df = predict_X_df.replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
+        _yr = orca.get_injectable('year') if orca.is_injectable('year') else 0
+        X_real, imp_info = None, None
+        if impute_on and not home_based:
+            la_rows = alts_df.loc[alts_idx]
+            la_rows = la_rows[la_rows.non_residential_sqft > 0]
+            X_real = predict_X_df
+            predict_X_df, imp_info = impute_new_building_stock(
+                predict_X_df, la_rows, int(_yr), int(orca.get_injectable('base_year')),
+                float(impute_config.get('decay_years', 10)),
+                new_building_stock_profile(la_rows, int(orca.get_injectable('base_year'))))
+            print("[elcm-impute] %s: new buildings %d, slots %d of %d, mean w %.2f"
+                  % (model_name, imp_info['buildings'], imp_info['slots'], len(predict_X_df),
+                     imp_info['mean_w']), flush=True)
+
         _t_sc = time.perf_counter()
-        # Prefer the scaler fitted during estimation
-        scaler_state = getattr(model, 'scaler_state', None)
-        if scaler_state is not None:
-            predict_X_df = apply_scaler_state(predict_X_df, scaler_state)
-        else:
-            scaler = RobustScaler()
-            predict_X_df = pd.DataFrame(
-                scaler.fit_transform(predict_X_df),
-                columns=predict_X_df.columns,
-                index=predict_X_df.index
-            )
-            predict_X_df = np.clip(predict_X_df, -5, 5)
+
+        def _scores(X):
+            # Prefer the scaler fitted during estimation
+            scaler_state = getattr(model, 'scaler_state', None)
+            if scaler_state is not None:
+                X = apply_scaler_state(X, scaler_state)
+            else:
+                scaler = RobustScaler()
+                X = pd.DataFrame(scaler.fit_transform(X), columns=X.columns, index=X.index)
+                X = np.clip(X, -5, 5)
+            with torch.no_grad():
+                return model.utility(torch.tensor(X.values, dtype=torch.float)
+                                     ).detach().cpu().numpy().flatten()
         _t_fw = time.perf_counter()
-        with torch.no_grad():
-            _u = model.utility(
-                torch.tensor(predict_X_df.values, dtype=torch.float)
-            ).detach().cpu().numpy().flatten()
+        _u = _scores(predict_X_df)
 
         # sigmoid of utility _u
         pred = 1.0 / (1.0 + np.exp(-_u))
@@ -465,23 +551,51 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
 
         # lift scheduled-event non-residential space (models.elcm.event_boost);
         # composes with the calibration above rather than replacing it
-        _yr = orca.get_injectable('year') if orca.is_injectable('year') else 0
         ev_cfg = elcm_event_boost_config or {}
+        ev_arr = None
         if float(ev_cfg.get("factor", 1.0)) != 1.0 and not home_based:
             ev_arr, n_ev = _elcm_event_boost(ev_cfg, final_alts_df, predict_X_df, _yr)
             if n_ev:
                 pred_weighted = pred_weighted * ev_arr
                 logit_weighted = logit_weighted + np.log(ev_arr)
+            else:
+                ev_arr = None
             print('[EventBoost] %s: factor %.2f max_age %s | %d of %d slots lifted (%.1f%%)'
                   % (model_name, float(ev_cfg.get("factor", 1.0)), ev_cfg.get("max_age", 0),
                      n_ev, len(predict_X_df), 100.0 * n_ev / max(len(predict_X_df), 1)),
                   flush=True)
 
-        picked_idx = pick_slots(pred_weighted, n, placement,
-                                seed=(int(_yr or 0) * 100000
-                                      + int(la_id) * 1000 + int(job_sector)),
+        _seed = int(_yr or 0) * 100000 + int(la_id) * 1000 + int(job_sector)
+        picked_idx = pick_slots(pred_weighted, n, placement, seed=_seed,
                                 log_scores=logit_weighted)
         picked_bid = predict_X_df.iloc[picked_idx].index
+
+        if X_real is not None and impute_config.get('compare', False):
+            # Snapshot comparison: the same slots and seed, scored without the imputation
+            # (calibration is applied the same way when it is enabled).
+            _u0 = _scores(X_real)
+            p0 = 1.0 / (1.0 + np.exp(-_u0))
+            if calibration.get("enabled", False):
+                p0, l0 = _elcm_calibrate(calibration, p0, _u0, X_real, final_alts_df,
+                                         la_id, job_sector, bld_age_var, taz_emp_ratio_var)
+            else:
+                l0 = _u0
+            if ev_arr is not None:  # same event boost as the imputed scores
+                p0, l0 = p0 * ev_arr, l0 + np.log(ev_arr)
+            picked0 = X_real.iloc[pick_slots(p0, n, placement, seed=_seed, log_scores=l0)].index
+            yb = alts_df['year_built']
+            is_new = yb.reindex(predict_X_df.index).to_numpy() > int(orca.get_injectable('base_year'))
+            row = dict(year=int(_yr), model=model_name, la=int(la_id), sector=int(job_sector),
+                       jobs=int(n), slots=int(len(predict_X_df)), new_slots=int(is_new.sum()),
+                       imputed_slots=imp_info['slots'], imputed_buildings=imp_info['buildings'],
+                       mean_u_new_real=float(_u0[is_new].mean()) if is_new.any() else np.nan,
+                       mean_u_new_imputed=float(_u[is_new].mean()) if is_new.any() else np.nan,
+                       mean_u_old=float(_u[~is_new].mean()) if (~is_new).any() else np.nan,
+                       picked_new_real=int((yb.reindex(picked0).to_numpy() > int(orca.get_injectable('base_year'))).sum()),
+                       picked_new_imputed=int((yb.reindex(picked_bid).to_numpy() > int(orca.get_injectable('base_year'))).sum()))
+            out = impute_config.get('log_csv') or os.path.join(
+                orca.get_injectable('runs_dir') if orca.is_injectable('runs_dir') else '.', 'elcm_impute_compare.csv')
+            pd.DataFrame([row]).to_csv(out, mode='a', header=not os.path.exists(out), index=False)
 
         # Assign buildings
         choosers_df.loc[final_choosers_df.index, 'building_id'] = picked_bid.values.astype(
@@ -549,6 +663,27 @@ def _hlcm_fill_prior(seg_var, rows, la_id, clip):
     r = np.nan_to_num(ratios[seg_var].reindex(key).to_numpy(), nan=1.0)
     is_new = rows['year_built'].to_numpy() > orca.get_injectable('base_year')
     return np.clip(np.where(is_new, r, 1.0), clip[0], clip[1]), int(is_new.sum())
+
+
+def _hlcm_pattern_prior(cfg, base_ratios, la_id, seg_var):
+    """Tract pattern prior (models.hlcm.calibration.pattern_prior): per candidate row,
+    clip(tract base share of the segment / large-area base share, 0.5, 2.0) ** beta, which
+    multiplies the calibrator target. It keeps the base-year differences between tracts, so
+    the cities do not become more alike over time. The tract base share is the calibrator's
+    own base (expected share when that option is on); the large-area share is the base-year
+    share of the joint segment (injectable hlcm_la_segment_base_shares, built at init and
+    kept across a checkpoint resume). Off (or no config): 1.0 for every row.
+    Tested 2026-11-14..16 as a harness wrapper (run5175: full joint segment, beta 1.0)."""
+    if not (cfg or {}).get('enabled', False):
+        return 1.0
+    beta = float(cfg.get('beta', 1.0))
+    if beta <= 0:
+        raise ValueError('pattern_prior.beta must be > 0, got %r' % beta)
+    la_share = float(orca.get_injectable('hlcm_la_segment_base_shares').get((la_id, seg_var), 0.0))
+    if la_share <= 0:
+        return 1.0  # the segment has no base-year households in the large area
+    r = np.nan_to_num(np.asarray(base_ratios, dtype='float64'), nan=0.0) / la_share
+    return np.clip(r, 0.5, 2.0) ** beta
 
 
 def _hlcm_expected_share(seg_var):
@@ -750,6 +885,17 @@ def _hlcm_stratified_counts(tract_ids, log_scores, tract_weights, n):
     return out, diag
 
 
+def _stratified_tract_weights(tract_weights, calibration, strength):
+    """Tract weights for the stratified counts. With calibration stratified_strength true
+    they are clipped and raised to the calibrator strength, as on the score path
+    (_hlcm_tract_adjustment); false keeps the shrunk weights unchanged (old behavior,
+    effective strength about 1)."""
+    if not calibration.get('stratified_strength', False):
+        return tract_weights
+    lo, hi = calibration.get('clip', (0.5, 2.0))
+    return pd.Series(tract_weights, dtype='float64').clip(lower=float(lo), upper=float(hi)) ** float(strength)
+
+
 def _pick_stratified(scores, log_scores, tract_ids, counts, method, seed=0):
     """Draw each tract's allotted slots with the model's own scores.
 
@@ -831,6 +977,223 @@ def _hlcm_calibration_regressor(y_train, tract_ids):
           % (mean_squared_error(y_tract.values, y_pred),
              mean_absolute_error(y_tract.values, y_pred)))
     return pd.Series(y_pred, index=X_train_scaled.index)
+
+
+_CITY_FACTORS = {}
+
+
+SIZE_CLASSES = ("1", "2", "3_4", "5p")
+
+
+def size_class(persons):
+    """Household size class (SIZE_CLASSES) of each persons value."""
+    p = np.asarray(persons)
+    return np.select([p <= 1, p == 2, p <= 4], ["1", "2", "3_4"], "5p")
+
+
+def _hlcm_size_match(cfg, persons, slot_tracts, la_id, seed):
+    """Which picked slot each placed household gets (models.hlcm.calibration.size_match).
+
+    The HLCM scores slots by building features only, so all households of a segment score
+    the same and the step pairs households with picked slots in table order: household size
+    plays no part. Here each size class (rarest first) draws its slots from the free ones
+    with weight clip(tract base share of the class / large-area base share, clip) ** beta,
+    shrunk toward 1 by n/(n+shrink_k) base-year households of the class in the tract. The
+    picked slots stay the same, so tract and city household counts do not change; only the
+    tract size mix does. Returns the slot position per household, or None when off."""
+    if not (cfg or {}).get('enabled', False):
+        return None
+    beta = float(cfg.get('beta', 1.0))
+    if beta <= 0:
+        raise ValueError('size_match.beta must be > 0, got %r' % beta)
+    lo, hi = cfg.get('clip', (0.5, 2.0))
+    k = float(cfg.get('shrink_k', 5))
+    base = orca.get_table('tract_hh_type_base_ratios').to_frame()
+    la_share = orca.get_injectable('hlcm_la_segment_base_shares')
+    cls = size_class(persons)
+    n = len(cls)
+    if len(slot_tracts) != n:
+        raise ValueError('size_match: %d households, %d slots' % (n, len(slot_tracts)))
+    rng = np.random.default_rng(seed)
+    free = np.ones(n, dtype=bool)
+    out = np.empty(n, dtype=np.int64)
+    classes = sorted(SIZE_CLASSES, key=lambda c: (cls == c).sum())
+    for c in classes:
+        idx = np.flatnonzero(cls == c)
+        if len(idx) == 0:
+            continue
+        var = 'tract_size_ratio_%s' % c
+        s = float(la_share.get((int(la_id), var), 0.0))
+        if var not in base.columns or s <= 0:
+            raise ValueError('size_match: no base share %s for large area %s; the base-year '
+                             'targets predate the size match' % (var, la_id))
+        r = base[var].reindex(slot_tracts).fillna(s).to_numpy() / s
+        mass = (base[var] * base['tract_hh_total']).reindex(slot_tracts).fillna(0).to_numpy()
+        r = 1.0 + (r - 1.0) * mass / (mass + k)
+        w = np.clip(r, lo, hi) ** beta
+        cand = np.flatnonzero(free)
+        take = rng.choice(cand, size=len(idx), replace=False, p=w[cand] / w[cand].sum())
+        out[idx] = take
+        free[take] = False
+    return out
+
+
+def _city_factor_fade_exponent(cfg, year):
+    """Exponent on the city factors (models.hlcm.calibration.city_factor_fade):
+    exp(-(year - start_year) / years) after start_year, else 1. The factors hold a city's
+    recent trend relative to its large area; the fade lets that trend weaken over time, so
+    a recent decline does not go on at the same rate for 30 years. years 0 or no setting = off."""
+    years = float((cfg or {}).get('years', 0) or 0)
+    if years < 0:
+        raise ValueError('city_factor_fade.years must be >= 0, got %r' % years)
+    if years == 0:
+        return 1.0
+    start = int(cfg['start_year'])
+    return float(np.exp(-max(0, int(year) - start) / years))
+
+
+def _city_factor_year_columns(df):
+    """Yearly factor columns f<year> of a city factor table, sorted by year."""
+    return sorted((int(c[1:]), c) for c in df.columns if len(c) == 5 and c[0] == 'f' and c[1:].isdigit())
+
+
+def _hlcm_city_factors(calibration, year=None):
+    """Per-city HLCM slot weight (city_id -> factor) from models.hlcm.calibration.city_factors
+    in model_structure.yaml: a csv in the configs folder (city_id, factor; optional column
+    hlcm_model = the HLCM model folder the factors were calibrated for). Empty or missing
+    setting: no factors (None). A named file that does not exist stops the run.
+    Optional yearly columns f<year> (e.g. f2026..f2055): with a year, the column of the latest
+    year <= year is used (the first column before its year); then city_factor_fade must be off,
+    because the yearly factors already hold the change over time.
+    Acts like a calibrated city constant: it scales the chance that a vacant unit in the
+    city is chosen, and leaves the model's coefficients alone. Made by
+    scripts/estimation/make_city_factors.py."""
+    name = calibration.get('city_factors')
+    if not name:
+        if None not in _CITY_FACTORS:
+            _CITY_FACTORS[None] = None
+            print('[city factors] none (models.hlcm.calibration.city_factors not set)', flush=True)
+        return None
+    path = name if os.path.isabs(name) else os.path.join(misc.configs_dir(), name)
+    if path not in _CITY_FACTORS:
+        if not os.path.exists(path):
+            raise FileNotFoundError('HLCM city factors %s (models.hlcm.calibration.city_factors) '
+                                    'not found' % path)
+        df = pd.read_csv(path, index_col='city_id')
+        f = df['factor']
+        ycols = _city_factor_year_columns(df)
+        model = (str(df['hlcm_model'].dropna().iloc[0])
+                 if 'hlcm_model' in df.columns and df['hlcm_model'].notna().any() else None)
+        current = (os.path.basename(os.path.normpath(orca.get_injectable('hlcm_model_path')))
+                   if orca.is_injectable('hlcm_model_path') else None)
+        print('[city factors] %s: %d cities, min %.3f median %.3f max %.3f; calibrated for '
+              'HLCM %s' % (path, len(f), f.min(), f.median(), f.max(), model), flush=True)
+        if ycols:
+            print('[city factors] yearly columns %s-%s' % (ycols[0][1], ycols[-1][1]), flush=True)
+        utils.run_log('HLCM city factors: %s (%d cities, calibrated for HLCM %s; run HLCM %s)'
+                      % (path, len(f), model, current))
+        if model != current:
+            print('[city factors] WARNING: factors calibrated for HLCM %s, this run uses %s; '
+                  'recalibrate (scripts/estimation/make_city_factors.py) or clear the setting'
+                  % (model, current), flush=True)
+        _CITY_FACTORS[path] = df
+    df = _CITY_FACTORS[path]
+    ycols = _city_factor_year_columns(df)
+    if not ycols or year is None:
+        return df['factor']
+    col = ycols[0][1]
+    for y, c in ycols:
+        if y <= int(year):
+            col = c
+    return df[col]
+
+
+_CITY_FEEDBACK = {}
+
+
+def _unit_households(bid, bld_city, unit):
+    """Placed households by target unit: building_id series, building city series, city -> unit."""
+    city = bld_city.reindex(bid[bid >= 0].to_numpy())
+    return city.map(unit).value_counts()
+
+
+def _end_of_year_households(year):
+    """(household building_id, building city_id) at the end of year, from this run's h5 or,
+    in a resumed run, from the checkpoint h5. None when neither holds the year."""
+    paths = [orca.get_injectable('run_h5')] if orca.is_injectable('run_h5') else []
+    if orca.is_injectable('use_checkpoint') and orca.get_injectable('use_checkpoint'):
+        paths.append(os.path.join(utils.get_runs_dir(), orca.get_injectable('runnum_to_resume')))
+    for p in paths:
+        if not p or not os.path.exists(p):
+            continue
+        with pd.HDFStore(p, 'r') as st:
+            if '/%d/households' % year in st.keys():
+                return (st['/%d/households' % year]['building_id'],
+                        st['/%d/buildings' % year]['city_id'])
+    return None
+
+
+def _city_target_feedback(calibration, year):
+    """Yearly multiplier (city_id -> m) on the HLCM city factors that steers each target unit
+    toward its household target (models.hlcm.calibration.city_target_feedback).
+    Targets: csv in configs with city_id, unit_id and t<year> = the unit's household target
+    (a unit is a city, a village + township join or a Detroit neighborhood). Computed once a
+    year, at the first HLCM step, before any household of the year is placed:
+      drift    = target(year-1) - unit households at the end of year-1 (outside the tolerance
+                 band +-tolerance x households, else 0)
+      expected = target(year) - households now - drift   (the target change + this year's
+                 removals: what the scheduled factors are made to place)
+      m        = ((expected + drift + eps) / (expected + eps)) ** (gain / beta)
+    beta is the placement response to the factor (placements ~ factor ** beta inside the
+    large area). Units under min_households keep m = 1. Empty setting: off (None)."""
+    cfg = calibration.get('city_target_feedback') or {}
+    if not cfg.get('targets') or year is None:
+        return None
+    year = int(year)
+    if year in _CITY_FEEDBACK:
+        return _CITY_FEEDBACK[year]
+    name = cfg['targets']
+    path = name if os.path.isabs(name) else os.path.join(misc.configs_dir(), name)
+    tg = pd.read_csv(path, index_col='city_id')
+    for y in (year - 1, year):
+        if 't%d' % y not in tg.columns:
+            raise ValueError('city target feedback: %s has no column t%d' % (path, y))
+    beta, gain = float(cfg.get('beta', 0.65)), float(cfg.get('gain', 1.0))
+    tol, min_hh = float(cfg.get('tolerance', 0.005)), float(cfg.get('min_households', 500))
+    lo, hi = cfg.get('clip', (0.5, 2.0))
+    unit = tg['unit_id']
+    T = tg.groupby('unit_id')[['t%d' % (year - 1), 't%d' % year]].first()
+    bld_city = orca.get_table('buildings').to_frame(['city_id'])['city_id']
+    h_now = _unit_households(orca.get_table('households').to_frame(['building_id'])['building_id'],
+                             bld_city, unit).reindex(T.index).fillna(0)
+    prev = _end_of_year_households(year - 1)
+    if prev is None:
+        print('[city feedback] %d: no households for the end of %d; drift 0' % (year, year - 1),
+              flush=True)
+        h_end = h_now.copy()
+        drift = pd.Series(0.0, index=T.index)
+    else:
+        h_end = _unit_households(prev[0], prev[1], unit).reindex(T.index).fillna(0)
+        drift = T['t%d' % (year - 1)] - h_end
+    band = tol * h_end
+    drift_eff = np.sign(drift) * (drift.abs() - band).clip(lower=0)
+    expected = T['t%d' % year] - h_now - drift
+    eps = (0.01 * h_now).clip(lower=5)
+    m = (((expected + drift_eff).clip(lower=0) + eps) / (expected.clip(lower=0) + eps)) ** (gain / beta)
+    m = m.clip(lo, hi).where(h_end >= min_hh, 1.0)
+    out = unit.map(m).fillna(1.0)
+    diag = pd.DataFrame({'target_prev': T['t%d' % (year - 1)], 'hh_end_prev': h_end,
+                         'drift': drift, 'drift_band': drift_eff, 'target': T['t%d' % year],
+                         'hh_now': h_now, 'expected': expected, 'm': m})
+    if orca.is_injectable('data_out_dir'):
+        d = os.path.join(orca.get_injectable('data_out_dir'), 'city_feedback')
+        os.makedirs(d, exist_ok=True)
+        diag.to_csv(os.path.join(d, '%d.csv' % year))
+    print('[city feedback] %d: %d units | sum |drift| %d (outside band %d) | m min %.3f median %.3f '
+          'max %.3f | %d at clip' % (year, len(T), drift.abs().sum(), drift_eff.abs().sum(), m.min(),
+                                     m.median(), m.max(), int(((m <= lo) | (m >= hi)).sum())), flush=True)
+    _CITY_FEEDBACK[year] = out
+    return out
 
 
 def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_calibration_config=None):
@@ -1054,6 +1417,13 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
             # Compute y_train = base / current (avoid divide-by-zero)
             y_train = _hlcm_calibration_target(
                 base_ratios, current_ratios, calibration.get('zero_base_share', 'floor'))
+            _prior = _hlcm_pattern_prior(
+                calibration.get('pattern_prior'), base_ratios, int(la_id), tract_segment_type_var)
+            if not np.isscalar(_prior):
+                print('[PatternPrior] %s: beta %s, mean |ln p| %.4f over %d rows'
+                      % (model_name, calibration['pattern_prior'].get('beta', 1.0),
+                         float(np.abs(np.log(_prior)).mean()), len(_prior)), flush=True)
+            y_train = y_train * _prior
 
             # Apply base/current per tract directly, or smooth it through the
             # regressor. Direct is the default
@@ -1156,6 +1526,25 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
                          np.abs(np.log(mcd_arr)).mean(), len(mcd_w),
                          100 * mcd_at_bound), flush=True)
 
+        # city factors (net-change calibration), multiplied into the same slot weight
+        city_arr = np.ones(len(predict_X_df))
+        _yr_cf = orca.get_injectable('year') if orca.is_injectable('year') else None
+        city_factors = _hlcm_city_factors(calibration, _yr_cf)
+        if city_factors is not None:
+            bld_city = alts.to_frame(['city_id'])['city_id'].reindex(predict_X_df.index)
+            city_arr = bld_city.map(city_factors).fillna(1.0).to_numpy()
+            fade = _city_factor_fade_exponent(calibration.get('city_factor_fade'), _yr_cf)
+            if city_factors.name != 'factor':
+                if fade != 1.0 or float((calibration.get('city_factor_fade') or {}).get('years', 0) or 0) > 0:
+                    raise ValueError('yearly city factors (%s) and city_factor_fade cannot both be on'
+                                     % city_factors.name)
+                print('[city factors] %s: year %s uses %s' % (model_name, _yr_cf, city_factors.name), flush=True)
+            city_arr = city_arr ** fade
+            feedback = _city_target_feedback(calibration, _yr_cf)
+            if feedback is not None:
+                city_arr = city_arr * bld_city.map(feedback).fillna(1.0).to_numpy()
+            tract_segment_adj_arr = tract_segment_adj_arr * city_arr
+
         # Apply individual weight components
         # default to multiplicative calibration
         pred_weighted = pred * tract_segment_adj_arr * fill_arr * mcd_arr
@@ -1173,11 +1562,13 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
         # the same score without the tract factor: the stratified path applies that
         # factor to the per-tract counts, so folding it into the mass as well would
         # square it. The fill prior stays in, since it varies unit by unit and so
-        # belongs to the model's own preference over slots.
-        # the MCD weight stays in, like the fill prior: it is a preference over
-        # slots, not a tract-count target, so the stratified path cannot square it
+        # belongs to the model's own preference over slots. The MCD weight and the city
+        # factor stay in too: neither is part of the tract weights, so the stratified
+        # path cannot square them, and without them here the stratified counts would
+        # ignore them.
         logit_model = (log_score + np.log(np.clip(fill_arr, 1e-12, None))
-                       + np.log(np.clip(mcd_arr, 1e-12, None)))
+                       + np.log(np.clip(mcd_arr, 1e-12, None))
+                       + np.log(np.clip(city_arr, 1e-12, None)))
 
         # year in the seed, or every simulation year draws the same random stream
         _yr = orca.get_injectable('year') if orca.is_injectable('year') else 0
@@ -1188,19 +1579,38 @@ def register_hlcm_model_step(model_name, alt_capacity='residential_units', hlcm_
         if (calibration.get('method', 'score') == 'stratified'
                 and tract_ids is not None):
             counts, cdiag = _hlcm_stratified_counts(
-                tract_ids, logit_model, tract_predicted_weights, n)
+                tract_ids, logit_model,
+                _stratified_tract_weights(tract_predicted_weights, calibration, cal_strength), n)
             picked_idx = _pick_stratified(pred_weighted, logit_model, tract_ids,
                                           counts, placement, seed=_seed)
             print('[Stratified] %s: %d of %d slots over %d tracts | %d tracts at '
-                  'capacity | mean |ln w| %.4f'
+                  'capacity | mean |ln w| %.4f | strength applied %s'
                   % (model_name, cdiag.get('placed', 0), cdiag.get('asked', 0),
                      cdiag.get('tracts', 0), cdiag.get('at_capacity', 0),
-                     cdiag.get('tilt', 0.0)))
+                     cdiag.get('tilt', 0.0),
+                     bool(calibration.get('stratified_strength', False))))
         else:
             picked_idx = pick_slots(
                 pred_weighted, n, placement, seed=_seed,
                 log_scores=logit_weighted)
         picked_bid = predict_X_df.iloc[picked_idx].index
+
+        # household size: which household gets which picked slot (counts unchanged)
+        size_cfg = calibration.get('size_match')
+        if (size_cfg or {}).get('enabled', False):
+            persons = choosers.to_frame(['persons']).persons.reindex(final_choosers_df.index)
+            slot_tracts = alts.to_frame(['tract_id'])['tract_id'].reindex(picked_bid).to_numpy()
+            order = _hlcm_size_match(size_cfg, persons.to_numpy(), slot_tracts, la_id, _seed + 1)
+            picked_bid = picked_bid[order]
+            cls = size_class(persons.to_numpy())
+            base = orca.get_table('tract_hh_type_base_ratios').to_frame()
+            big = cls == '5p'
+            r5 = base['tract_size_ratio_5p'].reindex(slot_tracts[order]).to_numpy()
+            print('[SizeMatch] %s: beta %s | %d households, 5+ persons %d | mean tract 5+ share '
+                  'of the 5+ households %.3f vs all %.3f'
+                  % (model_name, size_cfg.get('beta', 1.0), len(cls), int(big.sum()),
+                     float(np.nanmean(r5[big])) if big.any() else float('nan'),
+                     float(np.nanmean(r5))), flush=True)
 
         # update building_id
         choosers_df.loc[final_choosers_df.index, 'building_id'] = picked_bid.values.astype(
