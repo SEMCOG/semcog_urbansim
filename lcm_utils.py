@@ -217,22 +217,23 @@ ELCM_STOCK_COLS = (["b_total_jobs", "jobs_non_home_based", "jobs_home_based", "v
 
 
 def new_building_stock_profile(alts, base_year, min_buildings=5):
-    """Occupied-building profile by building type, from buildings of the base year or older
-    with jobs: occupancy (median non-home jobs / job space), home-based jobs per non-home job,
-    and the sector shares of all jobs. A type with fewer than min_buildings occupied buildings
-    uses the profile of all types."""
+    """Building profile by building type, from buildings of the base year or older:
+    occupancy (non-home jobs / job spaces summed over all of them, empty ones included),
+    and from the occupied ones home-based jobs per non-home job and the sector shares of
+    all jobs. A type with fewer than min_buildings occupied buildings uses the profile of
+    all types."""
     sec = [c for c in alts.columns if c.startswith("bldg_jobs_sector_")]
-    occ = alts[(alts.year_built <= base_year) & (alts.job_spaces > 0)
-               & (alts.jobs_non_home_based > 0)]
+    old = alts[(alts.year_built <= base_year) & (alts.job_spaces > 0)]
 
     def one(g):
-        nh = g.jobs_non_home_based.sum()
-        tot = g[sec].sum()
-        return pd.Series(dict(occupancy=float((g.jobs_non_home_based / g.job_spaces).clip(0, 1).median()),
-                              hb_per_nh=float(g.jobs_home_based.sum() / nh), n=len(g),
+        o = g[g.jobs_non_home_based > 0]
+        nh = o.jobs_non_home_based.sum()
+        tot = o[sec].sum()
+        return pd.Series(dict(occupancy=float(min(g.jobs_non_home_based.sum() / g.job_spaces.sum(), 1.0)),
+                              hb_per_nh=float(o.jobs_home_based.sum() / max(nh, 1)), n=len(o),
                               **(tot / max(tot.sum(), 1)).to_dict()))
-    allp = one(occ)
-    prof = occ.groupby("building_type_id").apply(one) if len(occ) else pd.DataFrame(columns=allp.index)
+    allp = one(old)
+    prof = old.groupby("building_type_id").apply(one) if len(old) else pd.DataFrame(columns=allp.index)
     prof = prof[prof.n >= min_buildings]
     return prof, allp
 

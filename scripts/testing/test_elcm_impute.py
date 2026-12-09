@@ -9,6 +9,7 @@ import pytest
 from lcm_utils import ELCM_STOCK_COLS, impute_new_building_stock, new_building_stock_profile
 
 SEC = ["bldg_jobs_sector_%d" % s for s in range(1, 19)]
+OCC = 260 / 590  # type 21 old buildings: non-home jobs / job spaces, the empty one included
 
 
 def make_alts():
@@ -41,11 +42,12 @@ def slots(a):
     return a.loc[np.repeat(a.index.to_numpy(), 2), ELCM_STOCK_COLS + ["other_feature"]].astype(float)
 
 
-def test_profile_uses_old_occupied_buildings_only():
+def test_profile_occupancy_counts_empty_old_buildings():
     prof, allp = new_building_stock_profile(make_alts(), base_year=2025)
-    assert list(prof.index) == [21]  # type 23 has one building < min_buildings
-    assert prof.loc[21, "n"] == 5    # the empty old building and the new ones are excluded
-    assert prof.loc[21, "occupancy"] == pytest.approx(0.5)  # median of 0.5, 0.6, 0.4, 0.5, 0.5
+    assert list(prof.index) == [21]  # type 23 has one occupied building < min_buildings
+    assert prof.loc[21, "n"] == 5    # occupied old buildings; new ones are excluded
+    assert prof.loc[21, "occupancy"] == pytest.approx(OCC)  # not the median of occupied (0.5)
+    assert prof.loc[21, "hb_per_nh"] == pytest.approx(24 / 260)
     assert prof.loc[21, ["bldg_jobs_sector_%d" % s for s in range(1, 19)]].sum() == pytest.approx(1)
     assert allp.n == 6
 
@@ -54,7 +56,7 @@ def test_imputed_columns_are_consistent():
     a = make_alts()
     X, info = impute_new_building_stock(slots(a), a, 2026, 2025, 10, new_building_stock_profile(a, 2025))
     new = X.loc[[101]]
-    assert np.allclose(new.jobs_non_home_based, 50.0)  # occupancy 0.5 x 100 job spaces
+    assert np.allclose(new.jobs_non_home_based, OCC * 100)  # occupancy x 100 job spaces
     assert np.allclose(new[SEC].sum(axis=1), new.b_total_jobs)
     assert np.allclose(new.jobs_non_home_based + new.jobs_home_based, new.b_total_jobs)
     assert np.allclose(new.vacant_job_spaces, 100 - new.b_total_jobs)
@@ -79,11 +81,11 @@ def test_fade_and_never_below_real():
         X, _ = impute_new_building_stock(slots(a), a, year, 2025, 10, prof)
         nh[year] = X.loc[101, "jobs_non_home_based"].iloc[0]
         assert X.loc[103, "jobs_non_home_based"].iloc[0] == 90  # real stock above imputed: no change
-    assert nh[2026] == pytest.approx(50.0)                     # age 0: full imputed stock
-    assert nh[2031] == pytest.approx(25.0)                     # age 5 of 10: half
+    assert nh[2026] == pytest.approx(OCC * 100)                 # age 0: full imputed stock
+    assert nh[2031] == pytest.approx(OCC * 50)                  # age 5 of 10: half
     assert nh[2036] == 0 and nh[2040] == 0                     # faded to the real stock
     X, _ = impute_new_building_stock(slots(a), a, 2030, 2025, 10, prof)
-    assert X.loc[102, "jobs_non_home_based"].iloc[0] == pytest.approx(50.0)  # built 2030: age 0
+    assert X.loc[102, "jobs_non_home_based"].iloc[0] == pytest.approx(OCC * 100)  # built 2030: age 0
 
 
 def test_partly_occupied_new_building_blends_up():
@@ -92,7 +94,7 @@ def test_partly_occupied_new_building_blends_up():
     a.loc[101, "vacant_job_spaces"] = 90
     X, _ = impute_new_building_stock(slots(a), a, 2031, 2025, 10, new_building_stock_profile(a, 2025))
     r = X.loc[101].iloc[0]
-    assert r.jobs_non_home_based == pytest.approx(10 + 0.5 * (50 - 10))
+    assert r.jobs_non_home_based == pytest.approx(10 + 0.5 * (OCC * 100 - 10))
     assert r[SEC].sum() == pytest.approx(r.b_total_jobs)
 
 
@@ -108,3 +110,10 @@ def test_no_new_buildings_returns_input():
     X0 = slots(a)
     X, info = impute_new_building_stock(X0, a, 2026, 2025, 10, new_building_stock_profile(a, 2025))
     assert X is X0 and info["slots"] == 0
+
+
+def test_occupancy_capped_at_one():
+    a = make_alts()
+    a.loc[a.year_built <= 2025, "jobs_non_home_based"] *= 5
+    prof, _ = new_building_stock_profile(a, 2025)
+    assert prof.loc[21, "occupancy"] == 1.0
