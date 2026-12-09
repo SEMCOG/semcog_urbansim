@@ -101,7 +101,7 @@ models:
         # compare: also score the same slots without it and append the result to log_csv
         # (default <runs dir>/elcm_impute_compare.csv).
         new_building_features:
-            enabled: false
+            enabled: true
             decay_years: 15
             compare: false
             log_csv:
