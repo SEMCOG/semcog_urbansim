@@ -85,10 +85,65 @@ def t_odds_shift_matches_the_factor():
     print("  PASS event share of draw weight 10.0%% -> %.2f%% at factor 1.2" % (100 * share))
 
 
+def stock():
+    """Old buildings: type 31 at 300/1000 (five occupied, one empty), type 42 with two
+    occupied (below min_buildings), type 21 full beyond its spaces."""
+    rows = [(i, 31, 1990, 100, 60) for i in range(1, 6)] + [(6, 31, 1990, 500, 0)]
+    rows += [(7, 42, 1990, 100, 90), (8, 42, 1990, 100, 90)]
+    rows += [(10 + i, 21, 1990, 10, 15) for i in range(5)]
+    df = pd.DataFrame(rows, columns=["bid", "building_type_id", "year_built", "job_spaces",
+                                     "jobs_non_home_based"])
+    return df.set_index("bid")
+
+
+def t_stock_occupancy_counts_empty_and_caps():
+    from lcm_utils import stock_occupancy
+    prof, allo = stock_occupancy(stock(), 2025)
+    assert abs(prof[31] - 0.3) < 1e-12, prof
+    assert prof[21] == 1.0 and 42 not in prof.index, prof
+    assert abs(allo - min((300 + 180 + 75) / (1000 + 200 + 50), 1.0)) < 1e-12, allo
+    print("  PASS stock occupancy: empty buildings counted, capped at 1, thin types left out")
+
+
+def ev(rows):
+    """rows: (building_id, building_type_id, job_spaces, jobs_non_home_based); all events."""
+    df = pd.DataFrame(rows, columns=["bid", "building_type_id", "job_spaces", "jobs_non_home_based"])
+    df["event_id"], df["non_residential_sqft"], df["year_built"] = 900000 + df.bid, 50000, 2030
+    return df.set_index("bid")
+
+
+def t_stop_at_ends_the_lift_at_stock_occupancy():
+    from lcm_utils import _elcm_event_boost, stock_occupancy
+    occ = stock_occupancy(stock(), 2025)
+    a = ev([(101, 31, 100, 26),    # 0.26 < 0.9 * 0.30 = 0.27 -> lifted
+            (102, 31, 100, 27),    # at 0.27                  -> not
+            (103, 31, 100, 80),    # well above                -> not
+            (104, 42, 100, 10),    # thin type, all-type 0.444 * 0.9 = 0.40 -> lifted
+            (105, 42, 100, 41),    # above 0.40               -> not
+            (106, 21, 100, 85)])   # 0.85 < 0.9 * 1.0         -> lifted
+    cfg = {"factor": 20.0, "max_age": 0, "stop_at": 0.9}
+    arr, n = _elcm_event_boost(cfg, a, slots(a, [2, 1, 1, 1, 1, 1]), 2035, occ)
+    assert n == 4 and np.allclose(arr, [20, 20, 1, 1, 20, 1, 20]), arr
+    print("  PASS stop_at 0.9 lifts only buildings below 0.9 x stock occupancy of their type")
+
+
+def t_stop_at_zero_or_no_occ_keeps_old_behavior():
+    from lcm_utils import _elcm_event_boost, stock_occupancy
+    a = ev([(101, 31, 100, 80), (102, 31, 100, 0)])
+    s = slots(a, [1, 1])
+    for cfg, occ in (({"factor": 20.0, "stop_at": 0}, stock_occupancy(stock(), 2025)),
+                     ({"factor": 20.0, "stop_at": 0.9}, None)):
+        arr, n = _elcm_event_boost(cfg, a, s, 2035, occ)
+        assert n == 2 and np.allclose(arr, [20, 20]), (cfg, arr)
+    print("  PASS stop_at 0 or no occupancy profile lifts every event slot as before")
+
+
 def main():
     tests = [t_factor_one_is_a_bitwise_noop, t_only_event_nonres_is_lifted,
              t_max_age_expires_the_lift, t_one_weight_per_slot_not_per_building,
-             t_missing_column_degrades_to_noop, t_odds_shift_matches_the_factor]
+             t_missing_column_degrades_to_noop, t_odds_shift_matches_the_factor,
+             t_stock_occupancy_counts_empty_and_caps, t_stop_at_ends_the_lift_at_stock_occupancy,
+             t_stop_at_zero_or_no_occ_keeps_old_behavior]
     fails = 0
     for fn in tests:
         try:

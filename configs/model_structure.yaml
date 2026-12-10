@@ -94,6 +94,9 @@ models:
             factor: 20.0
             # years after year_built the lift applies; 0 = for the whole run
             max_age: 30
+            # lift a building only while its non-home jobs / job spaces is below stop_at x the
+            # occupancy of existing buildings of its type in its large area; 0 = always
+            stop_at: 0.9
         # New-building job stock (non-home-based ELCM; false = old behavior). A building
         # built after the base year is scored with the job stock of its type in its large area
         # (total occupancy, empty buildings included; sector mix), faded over decay_years; only the

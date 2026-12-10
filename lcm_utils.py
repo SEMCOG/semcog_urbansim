@@ -238,6 +238,19 @@ def new_building_stock_profile(alts, base_year, min_buildings=5):
     return prof, allp
 
 
+def stock_occupancy(alts, base_year, min_buildings=5):
+    """Occupancy of buildings of the base year or older by building type: non-home jobs /
+    job spaces summed over all of them (empty ones included), capped at 1. A type with fewer
+    than min_buildings occupied buildings is left out; returns (by type, all types)."""
+    old = alts[(alts.year_built <= base_year) & (alts.job_spaces > 0)]
+    if not len(old):
+        return pd.Series(dtype=float), 1.0
+    g = old.groupby("building_type_id")
+    occ = (g.jobs_non_home_based.sum() / g.job_spaces.sum()).clip(upper=1.0)
+    n = g.jobs_non_home_based.apply(lambda x: int((x > 0).sum()))
+    return occ[n >= min_buildings], float(min(old.jobs_non_home_based.sum() / old.job_spaces.sum(), 1.0))
+
+
 def impute_new_building_stock(X, alts, year, base_year, decay_years, profile):
     """Give new buildings the job stock of an occupied building of their type.
 
@@ -344,12 +357,13 @@ def _elcm_calibrate(calibration, pred, utility, predict_X_df, final_alts_df,
     return pred_weighted, utility + log_cal
 
 
-def _elcm_event_boost(cfg, final_alts_df, predict_X_df, year):
+def _elcm_event_boost(cfg, final_alts_df, predict_X_df, year, occ=None):
     """Per-slot multiplier lifting scheduled-event non-residential space.
 
     An event is a project someone has told the model will exist, unlike the
     developer's speculative space, so it is offered to jobs ahead of the rest.
-    Slots fall away as a building fills, so the lift fades on its own.
+    With stop_at > 0 and occ = stock_occupancy(...), a building is lifted only while its
+    non-home jobs / job spaces is below stop_at * the occupancy of its type.
 
     Returns:
         tuple[np.ndarray, int]: multiplier per slot, slots lifted.
@@ -363,6 +377,12 @@ def _elcm_event_boost(cfg, final_alts_df, predict_X_df, year):
     max_age = int(cfg.get("max_age", 0) or 0)
     if max_age and year:
         ok &= (int(year) - rows["year_built"].to_numpy()) <= max_age
+    stop = float(cfg.get("stop_at", 0) or 0)
+    if stop > 0 and occ is not None and {"jobs_non_home_based", "job_spaces"} <= set(rows.columns):
+        prof, allo = occ
+        tgt = stop * prof.reindex(rows["building_type_id"].to_numpy()).fillna(allo).to_numpy()
+        cur = rows["jobs_non_home_based"].to_numpy() / np.maximum(rows["job_spaces"].to_numpy(), 1)
+        ok &= cur < tgt
     arr[ok] = f
     return arr, int(ok.sum())
 
@@ -420,6 +440,8 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
         taz_emp_ratio_var = f'taz_empratio_{job_sector}'
         space_col = 'job_spaces'
         impute_on = bool((impute_config or {}).get('enabled', False)) and not home_based
+        ev_cfg = elcm_event_boost_config or {}
+        stop_on = float(ev_cfg.get('stop_at', 0) or 0) > 0 and not home_based
 
         _t_alts = time.perf_counter()
         alts_df = alts.to_frame(list(set(
@@ -428,6 +450,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
                                                 'residential_units', 'event_id', 'year_built',
                                                 'non_residential_sqft']
             + (ELCM_STOCK_COLS if impute_on else [])
+            + (['jobs_non_home_based'] if stop_on else [])
         )))
         print(f"[alts-timing] ELCM la{la_id} sec{job_sector} "
               f"alts_to_frame={(time.perf_counter() - _t_alts) * 1000:.0f}ms "
@@ -445,6 +468,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
             variable_cols + [alt_capacity, space_col, bld_age_var, 'building_type_id',
                              taz_emp_ratio_var, 'residential_units', 'event_id',
                              'year_built', 'non_residential_sqft']
+            + (['jobs_non_home_based'] if stop_on else [])
         ))]
 
         # jobs placing rule defined in esimation, reused here
@@ -552,17 +576,21 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
 
         # lift scheduled-event non-residential space (models.elcm.event_boost);
         # composes with the calibration above rather than replacing it
-        ev_cfg = elcm_event_boost_config or {}
         ev_arr = None
         if float(ev_cfg.get("factor", 1.0)) != 1.0 and not home_based:
-            ev_arr, n_ev = _elcm_event_boost(ev_cfg, final_alts_df, predict_X_df, _yr)
+            occ = None
+            if stop_on:
+                r = alts_df.loc[alts_idx]
+                occ = stock_occupancy(r[r.non_residential_sqft > 0], int(orca.get_injectable('base_year')))
+            ev_arr, n_ev = _elcm_event_boost(ev_cfg, final_alts_df, predict_X_df, _yr, occ)
             if n_ev:
                 pred_weighted = pred_weighted * ev_arr
                 logit_weighted = logit_weighted + np.log(ev_arr)
             else:
                 ev_arr = None
-            print('[EventBoost] %s: factor %.2f max_age %s | %d of %d slots lifted (%.1f%%)'
+            print('[EventBoost] %s: factor %.2f max_age %s stop_at %s | %d of %d slots lifted (%.1f%%)'
                   % (model_name, float(ev_cfg.get("factor", 1.0)), ev_cfg.get("max_age", 0),
+                     ev_cfg.get("stop_at", 0),
                      n_ev, len(predict_X_df), 100.0 * n_ev / max(len(predict_X_df), 1)),
                   flush=True)
 
