@@ -40,8 +40,8 @@ def _p(*candidates):
 # Core run inputs (required for a forecast run)
 # ---------------------------------------------------------------------------
 BASE_HDF = _p(
-    f"{_LOCAL}/main_112426.h5",
-    "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_112426.h5",
+    f"{_LOCAL}/main_121126.h5",
+    "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_121126.h5",
 )
 # Test base HDF: SEMCOG_BASE_HDF replaces BASE_HDF. It must exist; there is no
 # fallback to the default, so a test never runs on the wrong base year silently.
@@ -191,8 +191,8 @@ def use_local_cache():
 # A full SHA-256 pass over large HDFs is intentionally a preflight operation.
 MIRROR_PAIRS = {
     "base HDF": (
-        f"{_LOCAL}/main_112426.h5",
-        ["/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_112426.h5"],
+        f"{_LOCAL}/main_121126.h5",
+        ["/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_121126.h5"],
     ),
     "accessibility HDF": (
         f"{_LOCAL}/access_indicators.h5",
