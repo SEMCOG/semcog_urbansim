@@ -238,6 +238,25 @@ def new_building_stock_profile(alts, base_year, min_buildings=5):
     return prof, allp
 
 
+def hb_random_place(jobs, hh, sectors, rng=np.random):
+    """Unplaced home-based jobs of the given sectors to the building of a household drawn
+    at random in the job's large area. Returns building_id by job index."""
+    j = jobs[(jobs.home_based_status >= 1) & (jobs.building_id == -1) & jobs.sector_id.isin(sectors)]
+    h = hh[(hh.building_id > 0) & (hh.sp_filter >= 0)]
+    out = []
+    for la, g in j.groupby("large_area_id"):
+        b = h.building_id[h.large_area_id == la].to_numpy()
+        if len(b):
+            out.append(pd.Series(b[rng.randint(0, len(b), len(g))], index=g.index))
+    return pd.concat(out) if out else pd.Series(dtype=np.int64)
+
+
+def hb_slots(df):
+    # home-based slots: occupied units only, so no job lands in an empty home
+    occ = df['residential_units'].to_numpy(dtype=float) - df['vacant_residential_units'].to_numpy(dtype=float)
+    return np.clip(np.nan_to_num(occ, nan=0.0), 0, None).astype(np.int64)
+
+
 def stock_occupancy(alts, base_year, min_buildings=5):
     """Occupancy of buildings of the base year or older by building type: non-home jobs /
     job spaces summed over all of them (empty ones included), capped at 1. A type with fewer
@@ -389,7 +408,7 @@ def _elcm_event_boost(cfg, final_alts_df, predict_X_df, year, occ=None):
 
 def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
                              elcm_calibration_config=None, elcm_event_boost_config=None,
-                             impute_config=None):
+                             impute_config=None, hb_random_sectors=()):
     @orca.step(model_name)
     def choice_model_simulate(emp_location_choice_models, job_btype_baseyear_prob_matrix):
         model = emp_location_choice_models[model_name]
@@ -403,6 +422,8 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
         la_id = model_name.split('_')[2][2:]
         home_based = model_name.split('_')[3] == 'homebased'
         job_sector = int(model_name.split('.')[0].split('_')[4][6:])
+        if home_based and job_sector in hb_random_sectors:
+            return  # placed by elcm_home_based
 
         filter_text = ''
         for cat_name, categories in model_desc['job_categories'].items():
@@ -418,7 +439,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
         if not home_based:
             alt_filter += f'&(non_residential_sqft>0)&({alt_capacity}>0)'
         else:
-            alt_filter += '&(residential_units>0)'
+            alt_filter += '&(residential_units>0)&(vacant_residential_units<residential_units)'
 
         # === GET DATA ===
         choosers = orca.get_table('jobs')
@@ -451,6 +472,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
                                                 'non_residential_sqft']
             + (ELCM_STOCK_COLS if impute_on else [])
             + (['jobs_non_home_based'] if stop_on else [])
+            + (['vacant_residential_units'] if home_based else [])
         )))
         print(f"[alts-timing] ELCM la{la_id} sec{job_sector} "
               f"alts_to_frame={(time.perf_counter() - _t_alts) * 1000:.0f}ms "
@@ -469,6 +491,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
                              taz_emp_ratio_var, 'residential_units', 'event_id',
                              'year_built', 'non_residential_sqft']
             + (['jobs_non_home_based'] if stop_on else [])
+            + (['vacant_residential_units'] if home_based else [])
         ))]
 
         # jobs placing rule defined in esimation, reused here
@@ -511,9 +534,7 @@ def register_elcm_model_step(model_name, alt_capacity='vacant_job_spaces',
             sampled_idx = repeated_idx.sample(M, replace=False, random_state=0).to_numpy()
             predict_X_df = final_alts_df.loc[sampled_idx, variable_cols]
         else:
-            hb_capacity = final_alts_df['residential_units'].to_numpy()
-            hb_capacity = np.nan_to_num(hb_capacity, nan=0.0)
-            hb_capacity = np.clip(hb_capacity, 0, None).astype(np.int64)
+            hb_capacity = hb_slots(final_alts_df)
             repeated_idx = pd.Series(
                 np.repeat(final_alts_df.index.to_numpy(), hb_capacity))
             _n_full = len(repeated_idx)

@@ -129,6 +129,10 @@ for name, model in list(hh_location_choice_models.items()):
         name, alt_capacity=model_configs['hlcm']['vacant_variable'],
         hlcm_calibration_config=model_configs['hlcm'].get('calibration'))
 
+def hb_random_sectors():
+    return [int(x) for x in ((model_configs.get('elcm') or {}).get('home_based_random') or {}).get('sectors') or []]
+
+
 for name, model in list(emp_location_choice_models.items()):
     lcm_utils.register_elcm_model_step(
         name, 
@@ -136,6 +140,7 @@ for name, model in list(emp_location_choice_models.items()):
         elcm_calibration_config=model_configs['elcm']['calibration'],
         impute_config=model_configs['elcm'].get('new_building_features'),
         elcm_event_boost_config=model_configs['elcm'].get('event_boost'),
+        hb_random_sectors=hb_random_sectors(),
     )
 
 
@@ -242,23 +247,16 @@ def clear_iteration_cache(year, base_year):
 
 @orca.step()
 def elcm_home_based(jobs, households):
-    wrap_jobs = jobs
-    _print_number_unplaced(wrap_jobs, "building_id")
-    jobs = wrap_jobs.to_frame(["building_id", "home_based_status", "large_area_id"])
-    jobs = jobs[(jobs.home_based_status >= 1) & (jobs.building_id == -1)]
+    # sectors in elcm.home_based_random: new home-based jobs go to random households
+    sec = hb_random_sectors()
+    if not sec:
+        return
+    j = jobs.to_frame(["building_id", "home_based_status", "large_area_id", "sector_id"])
     hh = households.to_frame(["building_id", "large_area_id", "sp_filter"])
-    hh = hh[(hh.building_id > 0) & (hh.sp_filter >= 0)]
-
-    for la, la_job in jobs.groupby("large_area_id"):
-        la_hh = hh[hh.large_area_id == la]
-        la_job["building_id"] = la_hh.sample(
-            len(la_job), replace=True
-        ).building_id.values
-        wrap_jobs.update_col_from_series(
-            "building_id", la_job["building_id"], cast=True
-        )
-
-    _print_number_unplaced(wrap_jobs, "building_id")
+    bid = lcm_utils.hb_random_place(j, hh, sec)
+    if len(bid):
+        jobs.update_col_from_series("building_id", bid, cast=True)
+    print("[elcm_home_based] sectors %s: %d jobs placed" % (sec, len(bid)), flush=True)
 
 
 @orca.injectable("mcd_hu_sampling_config")

@@ -145,7 +145,7 @@ try:
         + orca.get_injectable("hlcm_step_names")
         + orca.get_injectable("elcm_step_names")
         + [
-            # "elcm_home_based", # disable elcm_home_based due the the new NN based elcm
+            "elcm_home_based",  # sectors in elcm.home_based_random only
             "log_memory",  # after HLCM + ELCM
             "jobs_scaling_model",
             "seed_new_gq_buildings",  # must run immediately before gq_pop_scaling_model
