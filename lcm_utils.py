@@ -1174,7 +1174,9 @@ def _city_target_feedback(calibration, year):
                  removals: what the scheduled factors are made to place)
       m        = ((expected + drift + eps) / (expected + eps)) ** (gain / beta)
     beta is the placement response to the factor (placements ~ factor ** beta inside the
-    large area). Units under min_households keep m = 1. Empty setting: off (None)."""
+    large area). eps = max(1% of the unit's households now, eps_min): a smaller eps_min makes a
+    small unit react more to its drift (only units under 100 x eps_min households change).
+    Units under min_households keep m = 1 (0: every unit). Empty setting: off (None)."""
     cfg = calibration.get('city_target_feedback') or {}
     if not cfg.get('targets') or year is None:
         return None
@@ -1189,6 +1191,7 @@ def _city_target_feedback(calibration, year):
             raise ValueError('city target feedback: %s has no column t%d' % (path, y))
     beta, gain = float(cfg.get('beta', 0.65)), float(cfg.get('gain', 1.0))
     tol, min_hh = float(cfg.get('tolerance', 0.005)), float(cfg.get('min_households', 500))
+    eps_min = float(cfg.get('eps_min', 5))
     lo, hi = cfg.get('clip', (0.5, 2.0))
     unit = tg['unit_id']
     T = tg.groupby('unit_id')[['t%d' % (year - 1), 't%d' % year]].first()
@@ -1207,7 +1210,7 @@ def _city_target_feedback(calibration, year):
     band = tol * h_end
     drift_eff = np.sign(drift) * (drift.abs() - band).clip(lower=0)
     expected = T['t%d' % year] - h_now - drift
-    eps = (0.01 * h_now).clip(lower=5)
+    eps = (0.01 * h_now).clip(lower=eps_min)
     m = (((expected + drift_eff).clip(lower=0) + eps) / (expected.clip(lower=0) + eps)) ** (gain / beta)
     m = m.clip(lo, hi).where(h_end >= min_hh, 1.0)
     out = unit.map(m).fillna(1.0)

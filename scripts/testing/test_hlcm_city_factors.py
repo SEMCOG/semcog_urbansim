@@ -145,6 +145,26 @@ def test_feedback_steers_toward_targets(feedback_world, tmp_path):
     assert diag.loc["A", "drift"] == 20 and diag.loc["A", "hh_now"] == 950
 
 
+def test_feedback_small_units_first(feedback_world, tmp_path):
+    """min_households 0 steers the small unit C; a smaller eps_min makes it react more"""
+    t = pd.read_csv(tmp_path / "targets.csv")
+    t.loc[t.unit_id == "C", ["t2030", "t2031"]] = 102     # C: end of 2030 100 -> drift +2, band 0.5
+    t.to_csv(tmp_path / "targets.csv", index=False)
+    k = 1 / 0.65
+    expected = 102 - 95 - 2                              # target - households now - drift
+    for eps_min, eps in ((1, 1.0), (5, 5.0)):
+        lcm_utils._CITY_FEEDBACK.clear()
+        cfg = {"city_target_feedback": {**feedback_world, "min_households": 0, "eps_min": eps_min}}
+        m = lcm_utils._city_target_feedback(cfg, 2031)
+        assert m[4] == pytest.approx(((expected + 1.5 + eps) / (expected + eps)) ** k)
+    lcm_utils._CITY_FEEDBACK.clear()
+    strong = lcm_utils._city_target_feedback({"city_target_feedback": {**feedback_world, "min_households": 0, "eps_min": 1}}, 2031)
+    lcm_utils._CITY_FEEDBACK.clear()
+    weak = lcm_utils._city_target_feedback({"city_target_feedback": {**feedback_world, "min_households": 0}}, 2031)
+    assert strong[4] > weak[4] > 1
+    assert strong[1] == weak[1]                         # A (950 households): eps = 9.5 either way
+
+
 def test_feedback_once_per_year(feedback_world):
     cfg = {"city_target_feedback": feedback_world}
     first = lcm_utils._city_target_feedback(cfg, 2031)

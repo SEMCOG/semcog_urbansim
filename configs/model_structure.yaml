@@ -56,15 +56,19 @@ models:
             # yearly feedback toward the city household targets (lcm_utils._city_target_feedback):
             # csv in configs (city_id, unit_id, t<year>); beta = placement response to the factor;
             # drift inside +-tolerance x households is left to the model; empty targets = off.
-            # hlcm_city_targets.csv: 265 target units, t2025-t2055, from the City Household
-            # Targets review (smoothed for simulation) + the Memphis 2027 event households.
+            # hlcm_city_targets.csv: 290 target units, t2025-t2055, from the reviewer's MCD targets of
+            # 2026-12-13 (every city, township and village; Detroit by neighborhood at the current shares);
+            # each path moved to the base-year households, filled yearly and scaled to the large-area controls.
             city_target_feedback:
                 targets: hlcm_city_targets.csv
                 beta: 0.65
                 gain: 1.0
                 tolerance: 0.005
                 clip: [0.5, 2.0]
-                min_households: 500
+                # small units first (2026-12-11): every unit gets feedback (was: 500 households or more), and
+                # units under 500 households react more to their drift (eps_min 1, was 5)
+                min_households: 0
+                eps_min: 1
             # tract pattern prior (lcm_utils._hlcm_pattern_prior): the calibrator target x
             # clip(tract base share / large-area base share of the segment, 0.5, 2) ** beta;
             # keeps the base-year differences between tracts. run5175: on, beta 1.0.
