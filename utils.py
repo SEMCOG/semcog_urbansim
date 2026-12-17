@@ -1,4 +1,5 @@
 import os
+import time
 
 import numpy as np
 import orca
@@ -1290,3 +1291,436 @@ def log_res_developer_year(year, reg_7yr, reg_dev, la_hist_rate, la_dev, la_even
             f"  btype×LA:\n{bt}\n\n"
         )
     print(f"  res_developer log → {log_path}")
+
+
+# ---------------------------------------------------------------------------
+# City HH + HH pop rebalance (orca step hh_pop_rebalance in models.py): each year, after HLCM,
+# move a few whole households between target units of the same large area toward the unit
+# HH and HH pop targets.
+#   shift: a household to a vacant unit of another target unit (HH gap left by the HLCM feedback)
+#   swap:  two households of the same segment and housing class trade buildings (pop gap)
+# No household is created or edited; large-area HH and HH pop do not change.
+# On/off: HH_POP_REBALANCE in simulation_2055.py; target files: input_paths.py; settings:
+# models.hlcm.calibration.city_pop_rebalance. Plan: .claude/plans/HH_POP_REBALANCE_PLAN.md.
+# Entry point outside the simulation (DataFrames or orca tables, one year, read only):
+# rebalance_city_households.
+# ---------------------------------------------------------------------------
+_CITY_POP_T = {}  # loaded targets, by (hh path, pop path); read once per run
+
+
+def targets_yearly(df):
+    """t<year> columns -> float frame unit x every year, linear between the given years."""
+    # target years present in the file (t2025, t2030, ... -> 2025, 2030, ...)
+    yc = sorted(int(c[1:]) for c in df.columns if c[:1] == 't' and c[1:].isdigit())
+    # those columns as floats, named by year
+    t = df[['t%d' % y for y in yc]].astype(float)
+    t.columns = yc
+    # add the missing years and fill them on a straight line between the given years
+    return t.reindex(columns=range(yc[0], yc[-1] + 1)).interpolate(axis=1)
+
+
+def _city_target_frame(t):
+    """A target table (file path or DataFrame; city_id, unit_id, t<year>) indexed by city_id."""
+    # path: read it; frame: city_id as a column or already the index
+    t = pd.read_csv(t) if isinstance(t, (str, os.PathLike)) else t
+    return t.set_index('city_id') if 'city_id' in t.columns else t
+
+
+def load_city_pop_targets(hh_targets, pop_targets):
+    """(city -> unit, HH unit x year, HH pop unit x year). hh_targets / pop_targets: file paths
+    (cached per path pair) or DataFrames, one row per city (city_id, unit_id, t<year>)."""
+    paths = all(isinstance(t, (str, os.PathLike)) for t in (hh_targets, pop_targets))
+    k = (str(hh_targets), str(pop_targets))
+    if not paths or k not in _CITY_POP_T:
+        # both tables: one row per city (city_id, unit_id, t<year>)
+        h, p = _city_target_frame(hh_targets), _city_target_frame(pop_targets)
+        # city -> unit comes from the HH table; the pop table must group cities the same way
+        cu = h['unit_id']
+        bad = p['unit_id'].ne(cu.reindex(p.index))
+        if bad.any() or set(p['unit_id']) != set(cu):
+            raise ValueError('city pop targets: HH and pop targets differ in city -> unit (%d cities)%s'
+                             % (int(bad.sum()), ': %s, %s' % k if paths else ''))
+        # one target row per unit (the cities of a unit repeat it), filled to every year;
+        # pop rows in the HH table's unit order
+        H = targets_yearly(h.groupby('unit_id').first())
+        P = targets_yearly(p.groupby('unit_id').first()).reindex(H.index)
+        if not paths:  # frames: not cached (they may change between calls)
+            return cu, H, P
+        _CITY_POP_T[k] = (cu, H, P)
+    return _CITY_POP_T[k]
+
+
+def check_city_pop_targets(th, tp, unit_la, c_hh, c_pop, tol):
+    """Scale the unit targets of a large area to its controls when the sum is off by more
+    than tol. th, tp: unit targets; unit_la: unit -> LA; c_hh, c_pop: LA controls (None = that
+    kind is not checked). Returns (th, tp, rows); rows: one per LA and kind with target, control,
+    gap, scaled."""
+    th, tp = th.astype(float).copy(), tp.astype(float).copy()
+    rows = []
+    # same check for HH targets vs HH control and pop targets vs HH pop control
+    for kind, t, c in (('hh', th, c_hh), ('hh_pop', tp, c_pop)):
+        if c is None:  # no control given: not checked
+            continue
+        s = t.groupby(unit_la).sum()  # unit targets summed by LA
+        for la in sorted(set(s.index) | set(c.index)):
+            # gap of the LA target sum to the control; missing on either side counts as off
+            ts, cs = float(s.get(la, 0.0)), float(c.get(la, np.nan))
+            gap = (ts - cs) / cs if cs else np.nan
+            off = not np.isfinite(gap) or abs(gap) > tol
+            # off: scale every unit of the LA by control / sum (shares between units kept)
+            if off and ts > 0 and np.isfinite(cs):
+                m = unit_la.reindex(t.index).eq(la).to_numpy()
+                t[m] *= cs / ts
+            rows.append((la, kind, ts, cs, gap, off))
+    return th, tp, pd.DataFrame(rows, columns=['large_area_id', 'kind', 'target', 'control',
+                                               'gap', 'scaled'])
+
+
+def _rebalance_gap(t, x, band=0.0):
+    """Whole households / persons to move into (+) or out of (-) each unit this year. The
+    full gap: the yearly targets, filled in from the 5-year ones, already spread the change."""
+    # gap = target - current
+    g = t - x
+    # inside +-band (a count, not a share): 0 (left alone); else the whole gap, rounded
+    return np.rint(np.where(np.abs(g) <= band, 0.0, g)).astype(np.int64)
+
+
+def _rebalance_flows(give, take):
+    """North-west corner: pairs (i, j, n) moving give[i] to take[j], largest first."""
+    # senders and receivers with something to move, largest amount first
+    gi = [i for i in np.argsort(-give, kind='stable') if give[i] > 0]
+    tj = [j for j in np.argsort(-take, kind='stable') if take[j] > 0]
+    g, t = give.astype(np.int64).copy(), take.astype(np.int64).copy()  # amounts still open
+    # walk both lists: match the current sender with the current receiver for as much as
+    # both still have, then go to the next sender and / or receiver that is used up
+    out, a, b = [], 0, 0
+    while a < len(gi) and b < len(tj):
+        i, j = gi[a], tj[b]
+        n = min(g[i], t[j])
+        out.append((i, j, int(n)))
+        g[i] -= n
+        t[j] -= n
+        a += g[i] == 0
+        b += t[j] == 0
+    return out
+
+
+def _band_flows(t, x, band):
+    """Flows (i, j, n) for units with a gap beyond +-band. A unit beyond the band trades with any
+    unit whose gap goes the other way, also one inside the band, so a lone unit off target in its
+    large area still gets closed; two units inside the band never trade."""
+    # whole gap of every unit; beyond the band or not
+    r = np.rint(t - x).astype(np.int64)
+    s = np.abs(t - x) > band
+    give, take = np.maximum(-r, 0), np.maximum(r, 0)
+    # senders beyond the band, to any receiver (largest first, so those beyond the band come first)
+    f1 = _rebalance_flows(np.where(s, give, 0), take)
+    for i, j, n in f1:
+        give[i] -= n
+        take[j] -= n
+    # receivers beyond the band still open, from any sender left
+    return f1 + _rebalance_flows(give, np.where(s, take, 0))
+
+
+def hh_pop_rebalance(hb, hp, hs, hok, bu, bc, bres, bok, ula, th, tp, tol=10, rng=None):
+    """One year's shifts, swaps and pop shifts, all numpy. Targets are first scaled to the placed
+    LA totals. HH pop comes first: HH gaps are closed in full when they can be, the pop gap down
+    to +-tol persons, even at the cost of the HH match.
+    Few households placed by HLCM get involved: shifts pick sizes that also help the pop gap;
+    swaps use households already moved this year (shifted or swapped) first, then the rest,
+    and take the largest size difference first.
+
+    Households (one entry per household, households table order):
+      hb   int: row position of the household's building in the building arrays below
+           (not the building_id); -1 = unplaced, never moved
+      hp   int: persons in the household (its HH pop)
+      hs   int: segment, income tercile x has seniors (income_tercile * 2 + with_seniors);
+           a swap pairs two households of the same segment
+      hok  bool: may be moved (sp_filter >= 0); False = left where it is
+    Buildings (one entry per building, buildings table order):
+      bu   int: target unit position (index into ula / th / tp) of the building's city;
+           -1 = city in no target unit, its households are never moved
+      bc   int: housing class, 0 = single-family (81), 1 = multi-family, -1 = mobile home (84):
+           swaps are SF-SF or MF-MF; a shift puts an SF household in SF or MF, an MF household
+           in MF only; mobile-home households never move and mobile homes take no one
+      bres int: residential units (capacity for shifted households)
+      bok  bool: may receive a shifted household (residential, hu_filter 0, sp_filter >= 0)
+    Target units (one entry per unit, same order in all three):
+      ula  int: large area of the unit; households move only between units of one LA
+      th   float: HH target of the unit this year
+      tp   float: HH pop target of the unit this year
+    Settings:
+      tol        HH pop gap of +-tol persons or less counts as 0 (no moves); HH gaps have no band
+      rng        numpy Generator (utils.get_rng); None = unseeded
+    Returns (new hb, per-unit log frame: targets, HH and pop before / after, shifts, swaps,
+    pop shifts)."""
+    rng = rng or np.random.default_rng()
+    U = len(ula)  # number of target units
+    hb = hb.copy()  # household building position, updated as households move
+    hc = np.where(hb >= 0, bc[np.maximum(hb, 0)], -1)  # household class; -1 unplaced / mobile home
+    hok = hok & (hc >= 0)  # movable: not unplaced, not in a mobile home
+    hu = np.where(hb >= 0, bu[np.maximum(hb, 0)], -1)  # household unit; -1 none
+    on = hu >= 0  # households in a target unit
+    H0 = np.bincount(hu[on], minlength=U).astype(float)  # HH by unit, before
+    P0 = np.bincount(hu[on], weights=hp[on], minlength=U)  # pop by unit, before
+    th, tp = np.asarray(th, float).copy(), np.asarray(tp, float).copy()
+    for la in np.unique(ula):  # scale targets to the placed LA totals
+        m = ula == la
+        th[m] *= H0[m].sum() / th[m].sum() if th[m].sum() else 0
+        tp[m] *= P0[m].sum() / tp[m].sum() if tp[m].sum() else 0
+    sh_out, sh_in, sw = np.zeros(U, np.int64), np.zeros(U, np.int64), np.zeros(U, np.int64)  # log counts
+    ps_out, ps_in = np.zeros(U, np.int64), np.zeros(U, np.int64)  # pop shift log counts
+    touched = np.zeros(len(hb), bool)  # moved this year (shift or swap)
+
+    # shift: HH gap into vacant units
+    occ = np.bincount(hb[hb >= 0], minlength=len(bu))  # households by building
+    bok = bok & (bc >= 0)  # no mobile homes
+    free = np.where(bok & (bu >= 0), np.maximum(bres - occ, 0), 0)  # vacant units by building
+    vac = np.bincount(bu[bu >= 0], weights=free[bu >= 0], minlength=U)  # vacant units by unit
+    room = vac.astype(np.int64)  # vacant units a unit can take
+    gh = _rebalance_gap(th, H0)  # HH to add (+) / remove (-) this year, no band
+    gp0 = _rebalance_gap(tp, P0, tol)  # persons to add / remove, to pick shift sizes
+    for la in np.unique(ula):  # moves stay inside a large area
+        m = np.flatnonzero(ula == la)  # units of the LA
+        give = np.maximum(-gh[m], 0)  # surplus units: HH to send
+        take = np.minimum(np.maximum(gh[m], 0), room[m])  # deficit units: HH to take, up to the room
+        for a, b, n in _rebalance_flows(give, take):  # n households from unit i to unit j
+            i, j = m[a], m[b]
+            bj = np.flatnonzero((bu == j) & (free > 0))  # receiving buildings with vacancy
+            slots = rng.permutation(np.repeat(bj, free[bj]))[:n]  # n random vacant units in j
+            src = rng.permutation(np.flatnonzero((hu == i) & hok & ~touched))  # candidates in i, random order
+            # sizes that also help the pop gap: largest first when pop should go i -> j too,
+            # smallest first when it should go j -> i, else random (fewer swaps needed later)
+            if gp0[i] < 0 < gp0[j]:
+                src = src[np.argsort(-hp[src], kind='stable')]
+            elif gp0[j] < 0 < gp0[i]:
+                src = src[np.argsort(hp[src], kind='stable')]
+            k = 0  # households shifted in this flow
+            for c in (0, 1):  # SF slots take SF households; MF slots take MF or SF
+                s = slots[bc[slots] == c]  # slots of class c
+                h = src[(hc[src] <= c) & ~touched[src]][:len(s)]  # households allowed into class c
+                hb[h], hu[h], hc[h] = s[:len(h)], j, c  # move
+                touched[h] = True
+                np.subtract.at(free, s[:len(h)], 1)  # slot taken
+                k += len(h)
+            sh_out[i] += k
+            sh_in[j] += k
+
+    # swap: pop gap, same segment and housing class (SF-SF, MF-MF), HH counts unchanged.
+    # Households already moved this year (shifted or swapped) are used first, so the fewest
+    # households placed by HLCM get pulled in.
+    P1 = np.bincount(hu[on], weights=hp[on], minlength=U)  # pop by unit after shifts
+    key = hs.astype(np.int64) * 8 + hc  # swap cell: segment x class
+    for la in np.unique(ula):  # swaps stay inside a large area
+        m = np.flatnonzero(ula == la)
+        for a, b, n in _band_flows(tp[m], P1[m], tol):  # n persons i -> j
+            i, j = m[a], m[b]
+
+            # candidate pools: movable households in i (give the larger one) and j (the smaller)
+            A = rng.permutation(np.flatnonzero((hu == i) & hok))
+            B = rng.permutation(np.flatnonzero((hu == j) & hok))
+
+            # group by (side, already moved this year, cell, persons)
+            cell = {}
+            for g, X in (('a', A), ('b', B)):
+                for idx in X:
+                    cell.setdefault((g, bool(touched[idx]), key[idx], hp[idx]), []).append(idx)
+            rem = n  # persons still to move
+            dmax = int(hp[A].max() - hp[B].min()) if len(A) and len(B) else 0
+
+            # pairing order, cheapest first: households newly pulled in per person moved
+            # (new / d; new = 0 when both already moved this year, 1 when one did, 2 when neither);
+            # on a tie, more already-moved households first, then the larger size difference
+            order = sorted(((2 - ta - tb) / d, -(ta + tb), -d, ta, tb, d)
+                           for ta in (True, False) for tb in (True, False) for d in range(1, dmax + 1))
+            for *_, ta, tb, d in order:
+                if rem < d:
+                    continue
+                # j cells of this kind (already moved or not), in random order
+                jc = sorted({(k_, s_) for g, t_, k_, s_ in cell if g == 'b' and t_ == tb},
+                            key=lambda _: rng.random())
+                for kk, s in jc:
+                    # pair: i household of size s+d with j household of size s, same cell
+                    ca, cb = cell.get(('a', ta, kk, s + d), []), cell[('b', tb, kk, s)]
+                    q = min(len(ca), len(cb), rem // d)  # swaps: pairs available, no overshoot
+                    if q <= 0:
+                        continue
+
+                    # trade buildings; pairs leave this flow's pools
+                    x, y = np.array(ca[-q:]), np.array(cb[-q:])
+                    del ca[-q:], cb[-q:]
+                    hb[x], hb[y] = hb[y], hb[x].copy()
+                    hu[x], hu[y] = j, i
+                    touched[x] = touched[y] = True  # moved: preferred in later flows
+                    sw[i] += q
+                    sw[j] += q
+                    rem -= q * d  # d persons moved per swap
+            del cell
+
+    # pop shift: HH pop first. Pop gap still beyond +-tol after the swaps (no same-segment,
+    # same-class pair left) is closed by one-way moves into vacant units, which gives up the
+    # HH match of both units. Per flow, households already moved this year go first (no new
+    # household pulled in), then the largest that still fit the persons left (fewest households).
+    P1 = np.bincount(hu[on], weights=hp[on], minlength=U)  # pop by unit after swaps
+    for la in np.unique(ula):
+        m = np.flatnonzero(ula == la)
+        for a, b, n in _band_flows(tp[m], P1[m], tol):  # n persons still i -> j
+            i, j = m[a], m[b]
+            # vacant units in j by class, random order
+            bj = np.flatnonzero((bu == j) & (free > 0))
+            sl = rng.permutation(np.repeat(bj, free[bj]))
+            sl = {0: list(sl[bc[sl] == 0]), 1: list(sl[bc[sl] == 1])}
+            # candidates in i: already moved first, then larger first; none above n persons
+            src = np.flatnonzero((hu == i) & hok & (hp <= n) & (hp > 0))
+            src = src[np.lexsort((rng.random(len(src)), -hp[src], ~touched[src]))]
+            rem = n  # persons still to move
+            for h in src:
+                if hp[h] > rem:
+                    continue
+                # SF household: SF unit, else MF; MF household: MF unit only
+                c = next((c for c in ((0, 1) if hc[h] == 0 else (1,)) if sl[c]), None)
+                if c is None:
+                    continue
+                s_ = sl[c].pop()
+                hb[h], hu[h], hc[h], touched[h] = s_, j, c, True  # move
+                free[s_] -= 1
+                ps_out[i] += 1
+                ps_in[j] += 1
+                rem -= hp[h]
+                if rem == 0 or not (sl[0] or sl[1]):
+                    break
+
+    # guards and log
+    H1 = np.bincount(hu[on], minlength=U).astype(float)  # HH by unit, after
+    P2 = np.bincount(hu[on], weights=hp[on], minlength=U)  # pop by unit, after
+    for la in np.unique(ula):  # LA totals must not change
+        m = ula == la
+        if H1[m].sum() != H0[m].sum() or P2[m].sum() != P0[m].sum():
+            raise AssertionError('hh_pop_rebalance changed large area %s totals' % la)
+    occ1 = np.bincount(hb[hb >= 0], minlength=len(bu))  # households by building, after
+    if (occ1 > np.maximum(bres, occ)).any():  # no building above its units (or its old count)
+        raise AssertionError('hh_pop_rebalance overfilled %d buildings' % int((occ1 > np.maximum(bres, occ)).sum()))
+    log = pd.DataFrame({'large_area_id': ula, 'target_hh': th, 'hh_before': H0, 'hh_after': H1,
+                        'target_pop': tp, 'pop_before': P0, 'pop_after': P2,
+                        'shift_out': sh_out, 'shift_in': sh_in, 'swaps': sw,
+                        'pop_shift_out': ps_out, 'pop_shift_in': ps_in})
+    return hb, log
+
+
+def _table_cols(t, cols, opt=()):
+    """Columns of a DataFrame or an orca table (anything with .to_frame) as a DataFrame.
+    opt: optional columns, taken when present."""
+    if isinstance(t, pd.DataFrame):
+        miss = [c for c in cols if c not in t.columns]
+        if miss:
+            raise KeyError('city pop rebalance: missing columns %s' % miss)
+        return t[list(cols) + [c for c in opt if c in t.columns]]
+    # orca table: optional columns only when the table has them
+    have = set(t.columns)
+    return t.to_frame(list(cols) + [c for c in opt if c in have])
+
+
+def rebalance_city_households(households, buildings, year, hh_targets, pop_targets,
+                              c_hh=None, c_pop=None, pop_tol=10, check_tol=0.001, rng=None):
+    """City HH + HH pop rebalance of one year on whole tables: target check, then shifts, swaps
+    and pop shifts (hh_pop_rebalance). Reads only; nothing is written back. Used by the orca step
+    models.hh_pop_rebalance and usable on its own (e.g. post-processing selected years of a run).
+
+    Parameters:
+      households   DataFrame or orca table, index household_id (int); one row per household
+                     building_id     int    building the household lives in (-1 / unknown = unplaced)
+                     persons         int    persons in the household
+                     income_tercile  int    income third 1..3 (swap segment)
+                     with_seniors    int    1 = has a person 65+, else 0 (swap segment)
+                     sp_filter       int    < 0 = never moved
+      buildings    DataFrame or orca table, index building_id (int); one row per building
+                     city_id            int    city of the building (targets are by city)
+                     residential_units  int    housing units (room for shifted households)
+                     building_type_id   int    81 single-family, 84 mobile home, else multi-family
+                     hu_filter          int    0 = may take shifted households
+                     sp_filter          int    < 0 = takes no shifted household
+                     large_area_id      int    optional; missing: the unit_id prefix (3 of "3-1005")
+      year         int    year to rebalance; must lie within the target years (filled yearly)
+      hh_targets   str or DataFrame   HH targets: CSV path or frame, one row per city with
+                                      city_id (int), unit_id (str), t<year> (float) columns
+      pop_targets  str or DataFrame   HH pop targets, same layout and city -> unit as hh_targets
+      c_hh         Series or None     large-area HH control (index large_area_id, float);
+                                      None = no HH target check
+      c_pop        Series or None     large-area HH pop control, same form; None = no pop check
+      pop_tol      float   HH pop gap of +-pop_tol persons or less is left alone (default 10)
+      check_tol    float   share; target sum vs control off by more: unit targets scaled (0.001)
+      rng          numpy Generator or None   random draws; None = get_rng("hh_pop_rebalance", year)
+
+    Returns dict:
+      building_id  Series (int)    new building_id of every household, index household_id
+      moved        Index (int)     household_ids that moved
+      occupied     Series (int)    change in households by building, index building_id; non-zero only
+      log          DataFrame       per target unit (index unit_id): large_area_id, target_hh,
+                                   hh_before, hh_after, target_pop, pop_before, pop_after,
+                                   shift_out, shift_in, swaps, pop_shift_out, pop_shift_in
+      check        DataFrame       target check: year, large_area_id, kind (hh / hh_pop), target,
+                                   control, gap (share), scaled (bool)
+      warnings     list of str     messages for the large areas whose targets were scaled
+      summary      str             one-line summary (households moved, errors before / after)"""
+    t0 = time.time()  # timer
+    cu, H, P = load_city_pop_targets(hh_targets, pop_targets)  # city -> unit, targets [unit x year]
+    if year not in H.columns or year not in P.columns:  # no target this year
+        raise ValueError("city pop targets: no target for %d" % year)
+    b = _table_cols(buildings, ["city_id", "residential_units", "building_type_id", "hu_filter",
+                                "sp_filter"], opt=["large_area_id"])  # building attributes
+    hh = _table_cols(households, ["building_id", "persons", "income_tercile", "with_seniors",
+                                  "sp_filter"])  # household attributes
+
+    # unit -> LA: from the buildings of its cities, else the unit_id prefix
+    if "large_area_id" in b.columns:
+        city_la = b.drop_duplicates("city_id").set_index("city_id")["large_area_id"]  # city -> LA
+        ula = city_la.reindex(cu.index).groupby(cu).first().reindex(H.index)
+        if ula.isna().any():  # unit city not in buildings
+            raise ValueError("city pop targets: units with no buildings: %s" % list(ula.index[ula.isna()][:10]))
+    else:
+        ula = pd.Series(H.index.str.split("-").str[0].astype(int), index=H.index)
+    ula = ula.astype(int)
+
+    # targets vs controls: scale a large area's unit targets when their sum is off its control
+    th, tp, rows = check_city_pop_targets(H[year], P[year], ula, c_hh, c_pop, check_tol)
+    rows.insert(0, "year", year)
+    warn = ["!!! [city pop targets] WARNING %d large area %s %s: targets sum %.0f vs control %.0f "
+            "(%+.2f%%), targets scaled to the control" % (year, r.large_area_id, r.kind, r.target,
+                                                          r.control, 100 * r.gap)
+            for r in rows[rows.scaled].itertuples()]
+
+    # arrays by building position (b*) and household position (h*)
+    upos = pd.Series(np.arange(len(th)), index=th.index)  # unit id -> position
+    bu = b["city_id"].map(cu).map(upos).fillna(-1).to_numpy(np.int64)  # building unit, -1 none
+    bt = b["building_type_id"].to_numpy()
+    bc = np.where(bt == 81, 0, np.where(bt == 84, -1, 1)).astype(np.int8)  # class: 0 SF, 1 MF, -1 mobile home
+    bres = b["residential_units"].fillna(0).to_numpy(np.int64)  # housing units
+    bok = ((bres > 0) & (b["hu_filter"] == 0) & (b["sp_filter"] >= 0)).to_numpy()  # can take a shift
+    hb = b.index.get_indexer(hh["building_id"].to_numpy())  # household building position, -1 unplaced
+    hp = hh["persons"].to_numpy(np.int64)  # persons
+    hs = (hh["income_tercile"].to_numpy(np.int64) * 2  # segment: income third x senior
+          + hh["with_seniors"].to_numpy(np.int64))
+    hok = (hh["sp_filter"].fillna(-1) >= 0).to_numpy()  # movable
+
+    # rebalance
+    nb, log = hh_pop_rebalance(  # new building positions, per-unit log
+        hb, hp, hs, hok, bu, bc, bres, bok, ula.to_numpy(), th.to_numpy(), tp.to_numpy(),
+        tol=pop_tol, rng=rng if rng is not None else get_rng("hh_pop_rebalance", year))
+
+    # results by id
+    ch = np.flatnonzero(nb != hb)  # moved households
+    bid = hh["building_id"].copy()
+    bid.iloc[ch] = b.index.to_numpy()[nb[ch]]  # new building_id
+    d = np.bincount(nb[nb >= 0], minlength=len(b)) - np.bincount(hb[hb >= 0], minlength=len(b))
+    k = np.flatnonzero(d)  # buildings whose household count changed (shifts, pop shifts)
+    log.index = th.index.rename("unit_id")
+    e_hh = (log.hh_after - log.target_hh).abs().sum() / log.target_hh.sum()  # HH error after
+    e0 = (log.pop_before - log.target_pop).abs().sum() / log.target_pop.sum()  # pop error before
+    e_pop = (log.pop_after - log.target_pop).abs().sum() / log.target_pop.sum()  # pop error after
+    msg = ("[hh_pop_rebalance] %d: %d households moved (%d shifts, %d swaps, %d pop shifts) | "
+           "HH error %.2f%% | pop error %.2f%% -> %.2f%% | %.1fs"
+           % (year, len(ch), int(log.shift_out.sum()), int(log.swaps.sum()) // 2,
+              int(log.pop_shift_out.sum()), 100 * e_hh, 100 * e0, 100 * e_pop, time.time() - t0))
+    return {"building_id": bid, "moved": hh.index[ch],
+            "occupied": pd.Series(d[k], index=b.index[k]), "log": log, "check": rows,
+            "warnings": warn, "summary": msg}

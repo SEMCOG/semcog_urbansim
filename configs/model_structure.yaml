@@ -69,6 +69,12 @@ models:
                 # units under 500 households react more to their drift (eps_min 1, was 5)
                 min_households: 0
                 eps_min: 1
+            # city HH + HH pop rebalance (models.hh_pop_rebalance, utils; on/off: HH_POP_REBALANCE in
+            # simulation_2055.py, target files: input_paths.py): pop_tolerance = HH pop gap band left
+            # alone (persons); check_tolerance = target sum vs large-area control (share)
+            city_pop_rebalance:
+                pop_tolerance: 10
+                check_tolerance: 0.001
             # tract pattern prior (lcm_utils._hlcm_pattern_prior): the calibrator target x
             # clip(tract base share / large-area base share of the segment, 0.5, 2) ** beta;
             # keeps the base-year differences between tracts. run5175: on, beta 1.0.

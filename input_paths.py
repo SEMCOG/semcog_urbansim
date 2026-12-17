@@ -113,6 +113,15 @@ PARCEL_TO_LEGIS_CSV = _p(
     "data/parcel_to_legis.csv",
 )
 
+# City HH / HH pop targets by target unit (city_id, unit_id, t<year>), for the
+# hh_pop_rebalance step (on/off in simulation_2055.py)
+_REPO = os.path.dirname(os.path.abspath(__file__))
+CITY_HH_TARGETS_CSV = _p(f"{_REPO}/configs/hlcm_city_targets.csv")
+CITY_HH_POP_TARGETS_CSV = _p(
+    f"{_REPO}/configs/hlcm_city_hh_pop_targets.csv",
+    "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_tables/hlcm_city_hh_pop_targets.csv",
+)
+
 
 # ---------------------------------------------------------------------------
 # Output destination (optional run-archive copy; consumer guards on existence)

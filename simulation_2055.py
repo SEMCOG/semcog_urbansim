@@ -44,6 +44,15 @@ orca.add_injectable('scenario_emp_control_path', input_paths.SCENARIO_EMP_CONTRO
 orca.add_injectable('allow_total_pop_fallback', False)
 # households matching no control category: warn (False) or raise (True)
 orca.add_injectable('require_full_control_coverage', False)
+# city HH + HH pop rebalance after HLCM: target check vs controls + household shifts/swaps
+HH_POP_REBALANCE = False
+orca.add_injectable('hh_pop_rebalance', HH_POP_REBALANCE)
+orca.add_injectable('city_hh_targets_path', input_paths.CITY_HH_TARGETS_CSV)
+orca.add_injectable('city_hh_pop_targets_path', input_paths.CITY_HH_POP_TARGETS_CSV)
+if HH_POP_REBALANCE:
+    for _f in (input_paths.CITY_HH_TARGETS_CSV, input_paths.CITY_HH_POP_TARGETS_CSV):
+        if not os.path.exists(_f):
+            raise FileNotFoundError('HH_POP_REBALANCE: %s not found' % _f)
 # Nominal growth on prices and construction costs; issue #130
 REMI_PRICE_GROWTH = False
 orca.add_injectable('remi_price_growth', REMI_PRICE_GROWTH)
@@ -70,6 +79,7 @@ utils.write_run_metadata(
         "upload_to_carto": upload_to_carto,
         "run_debug": run_debug,
         "REMI_PRICE_GROWTH": REMI_PRICE_GROWTH,
+        "HH_POP_REBALANCE": HH_POP_REBALANCE,
     },
 )
 
@@ -143,6 +153,7 @@ try:
         # + ["mcd_hu_sampling"]
         + ["log_memory"]  # after REPM + housing-unit refine
         + orca.get_injectable("hlcm_step_names")
+        + (["hh_pop_rebalance"] if HH_POP_REBALANCE else [])
         + orca.get_injectable("elcm_step_names")
         + [
             "elcm_home_based",  # sectors in elcm.home_based_random only

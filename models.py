@@ -8,6 +8,7 @@ import operator
 from multiprocessing import Pool
 from collections import defaultdict
 import pickle
+import shutil
 
 import numpy as np
 import random
@@ -257,6 +258,55 @@ def elcm_home_based(jobs, households):
     if len(bid):
         jobs.update_col_from_series("building_id", bid, cast=True)
     print("[elcm_home_based] sectors %s: %d jobs placed" % (sec, len(bid)), flush=True)
+
+
+def _city_pop_cfg():
+    return (model_configs['hlcm'].get('calibration') or {}).get('city_pop_rebalance') or {}
+
+
+def _city_pop_dir():
+    d = os.path.join(orca.get_injectable("data_out_dir"), "city_pop_rebalance")
+    if not os.path.isdir(d):
+        os.makedirs(d)
+        for k in ("city_hh_targets_path", "city_hh_pop_targets_path"):
+            shutil.copy2(orca.get_injectable(k), d)
+    return d
+
+
+@orca.step("hh_pop_rebalance")
+def hh_pop_rebalance_step(year, households, buildings, annual_household_control_totals):
+    # after HLCM: unit HH / HH pop targets checked against the large-area controls (scaled with a
+    # warning when off), then shifts / swaps of whole households between target units of a large
+    # area. The work is utils.rebalance_city_households; this step feeds it and writes back.
+    cfg = _city_pop_cfg()  # settings: pop_tolerance, check_tolerance
+    ct = annual_household_control_totals.to_frame(["large_area_id", "total_number_of_households"])
+    c_hh = ct[ct.index == year].groupby("large_area_id")["total_number_of_households"].sum()  # LA HH control
+    c_pop = _resolve_hh_pop_target().to_frame()[str(year)]  # LA HH pop control
+    r = utils.rebalance_city_households(  # check + rebalance on the orca tables, read only
+        households, buildings, year,
+        orca.get_injectable("city_hh_targets_path"), orca.get_injectable("city_hh_pop_targets_path"),
+        c_hh=c_hh, c_pop=c_pop,
+        pop_tol=float(cfg.get("pop_tolerance", 10)),  # pop gap band left alone, persons
+        check_tol=float(cfg.get("check_tolerance", 0.001)),  # target sum vs control
+        rng=utils.get_rng("hh_pop_rebalance", year))
+    f = os.path.join(_city_pop_dir(), "target_check.csv")
+    r["check"].to_csv(f, mode="a", header=not os.path.exists(f), index=False)  # append check rows
+    for msg in r["warnings"]:  # warn per scaled LA
+        print("!" * 100 + "\n" + msg + "\n" + "!" * 100, flush=True)
+        utils.run_log(msg)
+    if len(r["moved"]):
+        households.update_col_from_series(  # write moved rows only
+            "building_id", r["building_id"].loc[r["moved"]], cast=True)
+        if "vacant_residential_units" in buildings.local_columns:  # stored vacancy: apply the change
+            d = r["occupied"]  # household change by building
+            v = buildings.local["vacant_residential_units"].loc[d.index] - d
+            buildings.update_col_from_series("vacant_residential_units", v, cast=True)
+        for (t, c), w in orca.orca._COLUMNS.items():  # drop stale household / person columns
+            if t in ("households", "persons"):
+                w.clear_cached()
+    r["log"].to_csv(os.path.join(_city_pop_dir(), "%d.csv" % year))  # per-unit log
+    print(r["summary"], flush=True)
+    utils.run_log(r["summary"])
 
 
 @orca.injectable("mcd_hu_sampling_config")
