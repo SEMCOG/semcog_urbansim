@@ -45,14 +45,14 @@ orca.add_injectable('allow_total_pop_fallback', False)
 # households matching no control category: warn (False) or raise (True)
 orca.add_injectable('require_full_control_coverage', False)
 # city HH + HH pop rebalance after HLCM: target check vs controls + household shifts/swaps
-HH_POP_REBALANCE = False
+HH_POP_REBALANCE = True
 orca.add_injectable('hh_pop_rebalance', HH_POP_REBALANCE)
 orca.add_injectable('city_hh_targets_path', input_paths.CITY_HH_TARGETS_CSV)
 orca.add_injectable('city_hh_pop_targets_path', input_paths.CITY_HH_POP_TARGETS_CSV)
-if HH_POP_REBALANCE:
-    for _f in (input_paths.CITY_HH_TARGETS_CSV, input_paths.CITY_HH_POP_TARGETS_CSV):
-        if not os.path.exists(_f):
-            raise FileNotFoundError('HH_POP_REBALANCE: %s not found' % _f)
+# city job rebalance after ELCM + job scaling: target check vs controls + job shifts
+JOB_REBALANCE = True
+orca.add_injectable('job_rebalance', JOB_REBALANCE)
+orca.add_injectable('city_job_targets_path', input_paths.CITY_JOB_TARGETS_CSV)
 # Nominal growth on prices and construction costs; issue #130
 REMI_PRICE_GROWTH = False
 orca.add_injectable('remi_price_growth', REMI_PRICE_GROWTH)
@@ -80,6 +80,7 @@ utils.write_run_metadata(
         "run_debug": run_debug,
         "REMI_PRICE_GROWTH": REMI_PRICE_GROWTH,
         "HH_POP_REBALANCE": HH_POP_REBALANCE,
+        "JOB_REBALANCE": JOB_REBALANCE,
     },
 )
 
@@ -87,6 +88,15 @@ utils.write_run_metadata(
 ## Initialize Model
 # =================
 import models
+
+# rebalance targets: read once from the share here, kept in memory for the run (no read later)
+for _k, _f, _need in (('city_hh_targets', input_paths.CITY_HH_TARGETS_CSV, HH_POP_REBALANCE),
+                      ('city_hh_pop_targets', input_paths.CITY_HH_POP_TARGETS_CSV, HH_POP_REBALANCE),
+                      ('city_job_targets', input_paths.CITY_JOB_TARGETS_CSV, JOB_REBALANCE)):
+    if _need:
+        orca.add_injectable(_k, utils.read_city_targets(
+            _f, cities=orca.get_injectable('store')['cities'] if _k == 'city_job_targets' else None))
+        print('[city targets] %s: %s' % (_k, _f), flush=True)
 from urbansim.utils import misc, networks
 import time
 import logging
@@ -159,6 +169,9 @@ try:
             "elcm_home_based",  # sectors in elcm.home_based_random only
             "log_memory",  # after HLCM + ELCM
             "jobs_scaling_model",
+        ]
+        + (["job_rebalance"] if JOB_REBALANCE else [])
+        + [
             "seed_new_gq_buildings",  # must run immediately before gq_pop_scaling_model
             "gq_pop_scaling_model",
             # "travel_model", #Fixme: on hold

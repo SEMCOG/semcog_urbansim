@@ -70,7 +70,7 @@ models:
                 min_households: 0
                 eps_min: 1
             # city HH + HH pop rebalance (models.hh_pop_rebalance, utils; on/off: HH_POP_REBALANCE in
-            # simulation_2055.py, target files: input_paths.py): pop_tolerance = HH pop gap band left
+            # simulation_2055.py, target files: input_paths.py, read once at start): pop_tolerance = HH pop gap band left
             # alone (persons); check_tolerance = target sum vs large-area control (share)
             city_pop_rebalance:
                 pop_tolerance: 10
@@ -111,6 +111,15 @@ models:
         # their large area (models.elcm_home_based); empty = all by the NN model
         home_based_random:
             sectors: [6]
+        # city job rebalance (models.job_rebalance, utils; on/off: JOB_REBALANCE in
+        # simulation_2055.py, target file: input_paths.py): large_areas = large areas rebalanced
+        # (others keep the model's jobs; empty = all); tolerance = job gap band left alone
+        # (jobs, per unit x sector x home-based status); check_tolerance = target sum vs
+        # large-area control (share)
+        city_job_rebalance:
+            large_areas: [99, 115, 161]
+            tolerance: 5
+            check_tolerance: 0.001
         # New-building job stock (non-home-based ELCM; false = old behavior). A building
         # built after the base year is scored with the job stock of its type in its large area
         # (total occupancy, empty buildings included; sector mix), faded over decay_years; only the

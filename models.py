@@ -8,7 +8,6 @@ import operator
 from multiprocessing import Pool
 from collections import defaultdict
 import pickle
-import shutil
 
 import numpy as np
 import random
@@ -266,11 +265,48 @@ def _city_pop_cfg():
 
 def _city_pop_dir():
     d = os.path.join(orca.get_injectable("data_out_dir"), "city_pop_rebalance")
-    if not os.path.isdir(d):
+    if not os.path.isdir(d):  # first time: a copy of the targets used (from memory)
         os.makedirs(d)
-        for k in ("city_hh_targets_path", "city_hh_pop_targets_path"):
-            shutil.copy2(orca.get_injectable(k), d)
+        for k in ("city_hh_targets", "city_hh_pop_targets"):
+            orca.get_injectable(k).to_csv(
+                os.path.join(d, os.path.basename(orca.get_injectable(k + "_path"))), index=False)
     return d
+
+
+def _rebalance_log(step, year, settings, r, left, detail, n_show=10):
+    """Append one step x year block to <run>/diagnostics/target_rebalance_log.log: settings,
+    target check (scaled groups), result, what is left off target (largest first), detail file."""
+    d = os.path.join(orca.get_injectable("data_out_dir"), "diagnostics")
+    os.makedirs(d, exist_ok=True)
+    ck = r["check"]
+    L = ["=" * 100, "%d %s | %s | %s" % (year, step, time.strftime("%Y-%m-%d %H:%M:%S"),
+                                          ", ".join("%s %s" % kv for kv in settings.items()))]
+    # target check: none (filled year / no control), all within, or the scaled groups
+    if not len(ck):
+        L.append("target check: none this year (filled year or no control)")
+    else:
+        L.append("target check: %d groups, %d scaled to the control" % (len(ck), int(ck.scaled.sum())))
+        L += ["  " + w.replace("!!! ", "") for w in r["warnings"]]
+    L.append("result: " + r["summary"])
+    # left off target after the moves, largest first
+    for kind, g in left.items():
+        L.append("left off target, %s: %d" % (kind, len(g)))
+        for k, x in g.reindex(g["gap"].abs().sort_values(ascending=False).index).head(n_show).iterrows():
+            L.append("  %-40s target %10.1f  after %10.0f  gap %+8.1f"
+                     % (k if not isinstance(k, tuple) else " / ".join(map(str, k)),
+                        x["target"], x["after"], x["gap"]))
+    L.append("detail: " + detail)
+    with open(os.path.join(d, "target_rebalance_log.log"), "a") as f:
+        f.write("\n".join(L) + "\n")
+
+
+def _left_off(log, t, a, band, la=True):
+    """Rows of a rebalance log still off target after the moves (|after - target| > band)."""
+    g = pd.DataFrame({"target": log[t], "after": log[a], "gap": log[a] - log[t]})
+    if la:
+        g.index = ["LA %s %s" % (l, i if not isinstance(i, tuple) else " / ".join(map(str, i)))
+                   for l, i in zip(log["large_area_id"], log.index)]
+    return g[g["gap"].abs() > band]
 
 
 @orca.step("hh_pop_rebalance")
@@ -284,7 +320,7 @@ def hh_pop_rebalance_step(year, households, buildings, annual_household_control_
     c_pop = _resolve_hh_pop_target().to_frame()[str(year)]  # LA HH pop control
     r = utils.rebalance_city_households(  # check + rebalance on the orca tables, read only
         households, buildings, year,
-        orca.get_injectable("city_hh_targets_path"), orca.get_injectable("city_hh_pop_targets_path"),
+        orca.get_injectable("city_hh_targets"), orca.get_injectable("city_hh_pop_targets"),  # in memory
         c_hh=c_hh, c_pop=c_pop,
         pop_tol=float(cfg.get("pop_tolerance", 10)),  # pop gap band left alone, persons
         check_tol=float(cfg.get("check_tolerance", 0.001)),  # target sum vs control
@@ -307,6 +343,59 @@ def hh_pop_rebalance_step(year, households, buildings, annual_household_control_
     r["log"].to_csv(os.path.join(_city_pop_dir(), "%d.csv" % year))  # per-unit log
     print(r["summary"], flush=True)
     utils.run_log(r["summary"])
+    tol = float(cfg.get("pop_tolerance", 10))
+    _rebalance_log("hh_pop_rebalance", year,  # diagnostics/target_rebalance_log.log
+                   {"pop_tolerance": tol, "check_tolerance": cfg.get("check_tolerance", 0.001)}, r,
+                   {"households (beyond 0.5)": _left_off(r["log"], "target_hh", "hh_after", 0.5),
+                    "HH pop (beyond %g persons)" % tol: _left_off(r["log"], "target_pop", "pop_after", tol)},
+                   "city_pop_rebalance/%d.csv" % year)
+
+
+def _city_job_dir():
+    d = os.path.join(orca.get_injectable("data_out_dir"), "city_job_rebalance")
+    if not os.path.isdir(d):  # first time: a copy of the targets used (from memory)
+        os.makedirs(d)
+        orca.get_injectable("city_job_targets").to_csv(
+            os.path.join(d, os.path.basename(orca.get_injectable("city_job_targets_path"))), index=False)
+    return d
+
+
+@orca.step("job_rebalance")
+def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals):
+    # after ELCM + job scaling: unit job targets by sector x home-based status checked against the
+    # large-area controls (scaled with a warning when off), then job shifts between target units
+    # of a large area. The work is utils.rebalance_city_jobs; this step feeds it and writes back.
+    cfg = model_configs['elcm'].get('city_job_rebalance') or {}  # settings: large_areas, tolerance, check_tolerance
+    ct = annual_employment_control_totals.to_frame(["large_area_id", "total_number_of_jobs"]).reset_index()
+    ct = ct[ct.year == year].astype({"large_area_id": int, "sector_id": int, "home_based_status": int})
+    c = ct.groupby(["large_area_id"] + utils.JOB_TARGET_KEYS)["total_number_of_jobs"].sum()  # LA control
+    r = utils.rebalance_city_jobs(  # check + rebalance on the orca tables, read only
+        jobs, buildings, year, orca.get_injectable("city_job_targets"), controls=c,  # in memory
+        large_areas=cfg.get("large_areas"),  # large areas rebalanced; others pass through
+        tol=float(cfg.get("tolerance", 5)),  # job gap band left alone, jobs
+        check_tol=float(cfg.get("check_tolerance", 0.001)),  # target sum vs control
+        rng=utils.get_rng("job_rebalance", year))
+    f = os.path.join(_city_job_dir(), "target_check.csv")
+    r["check"].to_csv(f, mode="a", header=not os.path.exists(f), index=False)  # append check rows
+    for msg in r["warnings"]:  # warn per scaled LA x sector x status
+        print("!" * 100 + "\n" + msg + "\n" + "!" * 100, flush=True)
+        utils.run_log(msg)
+    if len(r["moved"]):
+        jobs.update_col_from_series(  # write moved rows only
+            "building_id", r["building_id"].loc[r["moved"]], cast=True)
+        for (t, c_), w in orca.orca._COLUMNS.items():  # drop stale job / building job columns
+            if t == "jobs" or (t == "buildings" and "job" in c_):
+                w.clear_cached()
+    r["log"].to_csv(os.path.join(_city_job_dir(), "%d.csv" % year))  # per unit x group log
+    print(r["summary"], flush=True)
+    utils.run_log(r["summary"])
+    tol = float(cfg.get("tolerance", 5))
+    _rebalance_log("job_rebalance", year,  # diagnostics/target_rebalance_log.log
+                   {"large_areas": cfg.get("large_areas"), "tolerance": tol,
+                    "check_tolerance": cfg.get("check_tolerance", 0.001)}, r,
+                   {"city / sector / home-based (beyond %g jobs)" % tol:
+                        _left_off(r["log"], "target", "jobs_after", tol)},
+                   "city_job_rebalance/%d.csv" % year)
 
 
 @orca.injectable("mcd_hu_sampling_config")

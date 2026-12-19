@@ -113,14 +113,17 @@ PARCEL_TO_LEGIS_CSV = _p(
     "data/parcel_to_legis.csv",
 )
 
-# City HH / HH pop targets by target unit (city_id, unit_id, t<year>), for the
-# hh_pop_rebalance step (on/off in simulation_2055.py)
-_REPO = os.path.dirname(os.path.abspath(__file__))
-CITY_HH_TARGETS_CSV = _p(f"{_REPO}/configs/hlcm_city_targets.csv")
-CITY_HH_POP_TARGETS_CSV = _p(
-    f"{_REPO}/configs/hlcm_city_hh_pop_targets.csv",
-    "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_tables/hlcm_city_hh_pop_targets.csv",
-)
+# Rebalance targets (HH, HH pop, jobs): on the share only, not in git. Read once at start by
+# simulation_2055.py and kept in memory for the run (orca injectables city_hh_targets,
+# city_hh_pop_targets, city_job_targets); no read after that. Only the rebalance steps use them
+# (the HLCM city feedback keeps its own file in configs, models.hlcm.calibration).
+#   HH, HH pop: city_id, unit_id, t<year> (hh_pop_rebalance)
+#   jobs: city_id, sector_id, home_based_status, t<year> (unit_id optional), or the review
+#   layout (job_rebalance)
+CITY_TARGETS_DIR = "/mnt/hgfs/urbansim/RDF2055/reviews/city_targets/for_model"
+CITY_HH_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_hh_targets.csv"
+CITY_HH_POP_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_hh_pop_targets.csv"
+CITY_JOB_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_job_targets.csv"
 
 
 # ---------------------------------------------------------------------------

@@ -214,16 +214,27 @@ def t_tables_dataframe_or_orca():
     lg = r1['log']
     assert (lg.hh_after == np.rint(lg.target_hh)).all() and ((lg.pop_after - lg.target_pop).abs() <= 10).all()
     assert r1['summary'].startswith('[hh_pop_rebalance] 2030:')
+    # int32 building_id (run h5): same result, dtype kept
+    r4 = run(hh.astype({'building_id': np.int32}), bld, th, tp)
+    assert r4['building_id'].dtype == np.int32 and r4['building_id'].astype(np.int64).equals(r1['building_id'])
+    # controls: no check in a filled year (2030, between t2025 / t2035), checked in a given year
+    c = pd.Series([1.0], index=[5])
+    r5 = utils.rebalance_city_households(hh, bld, 2030, th, tp, c_hh=c, c_pop=c, pop_tol=10,
+                                         rng=np.random.default_rng(9))
+    assert len(r5['check']) == 0 and r5['warnings'] == [] and r5['log'].equals(r1['log'])
+    r6 = utils.rebalance_city_households(hh, bld, 2035, th, tp, c_hh=c, c_pop=c, pop_tol=10,
+                                         rng=np.random.default_rng(9))
+    assert len(r6['check']) == 2 and len(r6['warnings']) == 2
 
 
 def t_orca_steps():
     """The orca step of models.py on synthetic tables."""
     import orca
     src = open(os.path.join(ROOT, 'models.py')).read()
-    keep = {'_city_pop_cfg', '_city_pop_dir', 'hh_pop_rebalance_step'}
+    keep = {'_city_pop_cfg', '_city_pop_dir', '_rebalance_log', '_left_off', 'hh_pop_rebalance_step'}
     mod = ast.parse(src)
     mod.body = [n for n in mod.body if isinstance(n, ast.FunctionDef) and n.name in keep]
-    assert len(mod.body) == 3
+    assert len(mod.body) == 5
     tmp = tempfile.mkdtemp()
     try:
         hb, hp, hs, hok, bu, bc, bres, bok, ula = world((600, 400, 300))
@@ -253,6 +264,10 @@ def t_orca_steps():
         orca.add_injectable('random_seed', 1)
         orca.add_injectable('city_hh_targets_path', os.path.join(tmp, 'hh.csv'))
         orca.add_injectable('city_hh_pop_targets_path', os.path.join(tmp, 'pop.csv'))
+        orca.add_injectable('city_hh_targets', pd.read_csv(os.path.join(tmp, 'hh.csv')))
+        orca.add_injectable('city_hh_pop_targets', pd.read_csv(os.path.join(tmp, 'pop.csv')))
+        os.remove(os.path.join(tmp, 'hh.csv'))  # in memory only: the step must not read files
+        os.remove(os.path.join(tmp, 'pop.csv'))
         ns = {'orca': orca, 'np': np, 'pd': pd, 'os': os, 'shutil': shutil, 'time': time,
               'utils': utils, '_resolve_hh_pop_target': lambda: orca.DataFrameWrapper('r', remi),
               'model_configs': {'hlcm': {'calibration': {'city_pop_rebalance': {
@@ -263,6 +278,10 @@ def t_orca_steps():
         chk = pd.read_csv(os.path.join(d, 'target_check.csv'))
         assert chk[chk.kind == 'hh_pop'].scaled.all() and not chk[chk.kind == 'hh'].scaled.any()
         assert sorted(os.listdir(d)) == ['2030.csv', 'hh.csv', 'pop.csv', 'target_check.csv']
+        txt = open(os.path.join(tmp, 'diagnostics', 'target_rebalance_log.log')).read()
+        print(txt)
+        assert '2030 hh_pop_rebalance' in txt and 'WARNING 2030 large area 5 hh_pop' in txt
+        assert 'result: [hh_pop_rebalance] 2030:' in txt and 'detail: city_pop_rebalance/2030.csv' in txt
         out = orca.get_table('households').to_frame(['building_id', 'persons'])
         c = out.building_id.map(bld.city_id)
         assert (c.value_counts().reindex(cities) == H).all()  # HH by unit unchanged
