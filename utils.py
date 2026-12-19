@@ -1316,7 +1316,23 @@ def targets_yearly(df):
     t = df[['t%d' % y for y in yc]].astype(float)
     t.columns = yc
     # add the missing years and fill them on a straight line between the given years
-    return t.reindex(columns=range(yc[0], yc[-1] + 1)).interpolate(axis=1)
+    t = t.reindex(columns=range(yc[0], yc[-1] + 1)).interpolate(axis=1)
+    t.attrs["given"] = yc  # years in the file (not filled)
+    return t
+
+
+def read_city_targets(path, cities=None):
+    """Read a city target file (HH, HH pop or jobs) once, for a run to keep in memory. Job
+    targets in the review layout are converted to the job target layout (needs cities: index
+    city_id; large_area_id, city_name)."""
+    if not os.path.exists(path):
+        raise FileNotFoundError("city targets: %s not found" % path)
+    t = pd.read_csv(path)
+    if "city_id" not in t.columns and "jobs_target_outside_home" in t.columns:  # review layout
+        if cities is None:
+            raise ValueError("city job targets: review layout needs the cities table")
+        t = city_job_targets_from_review(t, cities)
+    return t
 
 
 def _city_target_frame(t):
@@ -1326,28 +1342,64 @@ def _city_target_frame(t):
     return t.set_index('city_id') if 'city_id' in t.columns else t
 
 
+def load_city_targets(targets, keys=()):
+    """(city -> unit, targets [unit (+ keys) x every year]). targets: file path or DataFrame, one
+    row per city (and key): city_id, unit_id, keys..., t<year>; the cities of a unit repeat its
+    target; no unit_id = one unit per city (unit_id = city_id). keys: extra target columns (e.g.
+    sector_id, home_based_status). Other columns (e.g. large_area_id) are ignored."""
+    t = _city_target_frame(targets)
+    keys = list(keys)
+    if "unit_id" not in t.columns:  # no unit_id: every city is its own unit
+        t = t.assign(unit_id=t.index.to_numpy())
+    # city -> unit: one unit per city
+    cu = t['unit_id'].groupby(level=0).first()
+    if (t['unit_id'] != cu.reindex(t.index)).any():
+        raise ValueError('city targets: a city in more than one unit')
+    # one target row per unit (and key), filled to every year
+    T = targets_yearly(t.groupby(['unit_id'] + keys).first())
+    return cu, T
+
+
 def load_city_pop_targets(hh_targets, pop_targets):
     """(city -> unit, HH unit x year, HH pop unit x year). hh_targets / pop_targets: file paths
     (cached per path pair) or DataFrames, one row per city (city_id, unit_id, t<year>)."""
     paths = all(isinstance(t, (str, os.PathLike)) for t in (hh_targets, pop_targets))
     k = (str(hh_targets), str(pop_targets))
     if not paths or k not in _CITY_POP_T:
-        # both tables: one row per city (city_id, unit_id, t<year>)
-        h, p = _city_target_frame(hh_targets), _city_target_frame(pop_targets)
         # city -> unit comes from the HH table; the pop table must group cities the same way
-        cu = h['unit_id']
-        bad = p['unit_id'].ne(cu.reindex(p.index))
-        if bad.any() or set(p['unit_id']) != set(cu):
+        cu, H = load_city_targets(hh_targets)
+        cp, P = load_city_targets(pop_targets)
+        bad = cp.ne(cu.reindex(cp.index))
+        if bad.any() or set(cp) != set(cu):
             raise ValueError('city pop targets: HH and pop targets differ in city -> unit (%d cities)%s'
                              % (int(bad.sum()), ': %s, %s' % k if paths else ''))
-        # one target row per unit (the cities of a unit repeat it), filled to every year;
-        # pop rows in the HH table's unit order
-        H = targets_yearly(h.groupby('unit_id').first())
-        P = targets_yearly(p.groupby('unit_id').first()).reindex(H.index)
+        P = P.reindex(H.index)  # pop rows in the HH table's unit order
         if not paths:  # frames: not cached (they may change between calls)
             return cu, H, P
         _CITY_POP_T[k] = (cu, H, P)
     return _CITY_POP_T[k]
+
+
+def scale_targets_to_controls(t, grp, c, tol):
+    """Scale the targets of each control group (a large area, or large area x sector x ...) to
+    its control when their sum is off by more than tol (share). t: targets; grp: group of each
+    target (same index); c: control by group. Returns (t, rows); rows: (group, target, control,
+    gap, scaled) per group; a group missing on either side counts as off."""
+    t = t.astype(float).copy()
+    s = t.groupby(grp).sum()  # targets summed by group
+    rows, fac = [], {}
+    for g in sorted(set(s.index) | set(c.index)):
+        # gap of the group's target sum to its control
+        ts, cs = float(s.get(g, 0.0)), float(c.get(g, np.nan))
+        gap = (ts - cs) / cs if cs else np.nan
+        off = not np.isfinite(gap) or abs(gap) > tol
+        # off: every target of the group times control / sum (shares within it kept)
+        if off and ts > 0 and np.isfinite(cs):
+            fac[g] = cs / ts
+        rows.append((g, ts, cs, gap, off))
+    if fac:
+        t *= np.array([fac.get(g, 1.0) for g in grp])
+    return t, rows
 
 
 def check_city_pop_targets(th, tp, unit_la, c_hh, c_pop, tol):
@@ -1358,22 +1410,15 @@ def check_city_pop_targets(th, tp, unit_la, c_hh, c_pop, tol):
     th, tp = th.astype(float).copy(), tp.astype(float).copy()
     rows = []
     # same check for HH targets vs HH control and pop targets vs HH pop control
+    out = {}
     for kind, t, c in (('hh', th, c_hh), ('hh_pop', tp, c_pop)):
         if c is None:  # no control given: not checked
+            out[kind] = t
             continue
-        s = t.groupby(unit_la).sum()  # unit targets summed by LA
-        for la in sorted(set(s.index) | set(c.index)):
-            # gap of the LA target sum to the control; missing on either side counts as off
-            ts, cs = float(s.get(la, 0.0)), float(c.get(la, np.nan))
-            gap = (ts - cs) / cs if cs else np.nan
-            off = not np.isfinite(gap) or abs(gap) > tol
-            # off: scale every unit of the LA by control / sum (shares between units kept)
-            if off and ts > 0 and np.isfinite(cs):
-                m = unit_la.reindex(t.index).eq(la).to_numpy()
-                t[m] *= cs / ts
-            rows.append((la, kind, ts, cs, gap, off))
-    return th, tp, pd.DataFrame(rows, columns=['large_area_id', 'kind', 'target', 'control',
-                                               'gap', 'scaled'])
+        out[kind], r = scale_targets_to_controls(t, unit_la.reindex(t.index), c, tol)
+        rows += [(x[0], kind) + x[1:] for x in r]
+    return out['hh'], out['hh_pop'], pd.DataFrame(rows, columns=['large_area_id', 'kind', 'target',
+                                                                 'control', 'gap', 'scaled'])
 
 
 def _rebalance_gap(t, x, band=0.0):
@@ -1620,6 +1665,24 @@ def _table_cols(t, cols, opt=()):
     return t.to_frame(list(cols) + [c for c in opt if c in have])
 
 
+def _unit_la(b, cu, units, drop_empty=False):
+    """unit -> large area: from the buildings of its cities (b: city_id, large_area_id), else
+    the unit_id prefix (3 of "3-1005") when b has no large_area_id. A unit with no buildings:
+    error, or left out when drop_empty (nothing to move there)."""
+    if "large_area_id" in b.columns:
+        city_la = b.drop_duplicates("city_id").set_index("city_id")["large_area_id"]  # city -> LA
+        ula = city_la.reindex(cu.index).groupby(cu).first().reindex(units)
+        if ula.isna().any() and drop_empty:
+            ula = ula.dropna()
+        elif ula.isna().any():  # unit city not in buildings
+            raise ValueError("city targets: units with no buildings: %s" % list(ula.index[ula.isna()][:10]))
+    elif pd.api.types.is_string_dtype(pd.Index(units)):
+        ula = pd.Series(pd.Index(units).str.split("-").str[0].astype(int), index=units)
+    else:
+        raise ValueError("city targets: buildings need large_area_id (unit ids carry no large area)")
+    return ula.astype(int)
+
+
 def rebalance_city_households(households, buildings, year, hh_targets, pop_targets,
                               c_hh=None, c_pop=None, pop_tol=10, check_tol=0.001, rng=None):
     """City HH + HH pop rebalance of one year on whole tables: target check, then shifts, swaps
@@ -1671,17 +1734,12 @@ def rebalance_city_households(households, buildings, year, hh_targets, pop_targe
     hh = _table_cols(households, ["building_id", "persons", "income_tercile", "with_seniors",
                                   "sp_filter"])  # household attributes
 
-    # unit -> LA: from the buildings of its cities, else the unit_id prefix
-    if "large_area_id" in b.columns:
-        city_la = b.drop_duplicates("city_id").set_index("city_id")["large_area_id"]  # city -> LA
-        ula = city_la.reindex(cu.index).groupby(cu).first().reindex(H.index)
-        if ula.isna().any():  # unit city not in buildings
-            raise ValueError("city pop targets: units with no buildings: %s" % list(ula.index[ula.isna()][:10]))
-    else:
-        ula = pd.Series(H.index.str.split("-").str[0].astype(int), index=H.index)
-    ula = ula.astype(int)
+    ula = _unit_la(b, cu, H.index)  # unit -> LA
 
-    # targets vs controls: scale a large area's unit targets when their sum is off its control
+    # targets vs controls: scale a large area's unit targets when their sum is off its control;
+    # filled year: no check (straight line vs controls)
+    if year not in H.attrs.get("given", [year]):
+        c_hh = c_pop = None
     th, tp, rows = check_city_pop_targets(H[year], P[year], ula, c_hh, c_pop, check_tol)
     rows.insert(0, "year", year)
     warn = ["!!! [city pop targets] WARNING %d large area %s %s: targets sum %.0f vs control %.0f "
@@ -1710,7 +1768,7 @@ def rebalance_city_households(households, buildings, year, hh_targets, pop_targe
     # results by id
     ch = np.flatnonzero(nb != hb)  # moved households
     bid = hh["building_id"].copy()
-    bid.iloc[ch] = b.index.to_numpy()[nb[ch]]  # new building_id
+    bid.iloc[ch] = b.index.to_numpy()[nb[ch]].astype(bid.dtype)  # new building_id (households dtype)
     d = np.bincount(nb[nb >= 0], minlength=len(b)) - np.bincount(hb[hb >= 0], minlength=len(b))
     k = np.flatnonzero(d)  # buildings whose household count changed (shifts, pop shifts)
     log.index = th.index.rename("unit_id")
@@ -1723,4 +1781,334 @@ def rebalance_city_households(households, buildings, year, hh_targets, pop_targe
               int(log.pop_shift_out.sum()), 100 * e_hh, 100 * e0, 100 * e_pop, time.time() - t0))
     return {"building_id": bid, "moved": hh.index[ch],
             "occupied": pd.Series(d[k], index=b.index[k]), "log": log, "check": rows,
+            "warnings": warn, "summary": msg}
+
+
+# ---------------------------------------------------------------------------
+# City job rebalance (orca step job_rebalance in models.py): each year, after ELCM and the job
+# scaling, shift a few jobs between target units of the same large area toward the unit job
+# targets by sector x home-based status. Shifts only (no swaps: building types suit sectors
+# differently). Reuses the HH rebalance helpers: targets, control check, unit -> LA, flows.
+# Entry point outside the simulation: rebalance_city_jobs.
+# ---------------------------------------------------------------------------
+_CITY_JOB_T = {}  # loaded job targets, by path; read once per run
+JOB_TARGET_KEYS = ["sector_id", "home_based_status"]
+
+
+def _city_key(la, name):
+    """(large area, name) match key: '(County)' suffix, case, spaces and punctuation dropped."""
+    n = pd.Series(name, dtype=str).str.replace(r"\s*\(.*\)$", "", regex=True)
+    return list(zip(pd.Series(la).astype(int), n.str.lower().str.replace(r"[^a-z0-9]", "", regex=True)))
+
+
+def city_job_targets_from_review(review, cities):
+    """Review target table -> job target layout (city_id, unit_id, sector_id, home_based_status,
+    t<year>). review: path or DataFrame, long by year (unit_id, la, name, year, sector
+    'sector_NN' / 'all', jobs_target, jobs_target_outside_home); non-home-based target =
+    jobs_target_outside_home, home-based = jobs_target - jobs_target_outside_home; 'all' rows
+    dropped. cities: DataFrame (index city_id; large_area_id, city_name), matched on large area
+    and name."""
+    r = pd.read_csv(review) if isinstance(review, (str, os.PathLike)) else review
+    r = r[r["sector"] != "all"]
+    # city_id from (large area, name); every unit must match one city
+    u = r.drop_duplicates("unit_id")
+    ck = dict(zip(_city_key(cities["large_area_id"], cities["city_name"]), cities.index))
+    cid = pd.Series([ck.get(k) for k in _city_key(u["la"], u["name"])], index=u["unit_id"].to_numpy())
+    if cid.isna().any():
+        raise ValueError("city job targets: units with no city: %s" % list(cid.index[cid.isna()][:10]))
+    # one row per unit x sector x status x year, then wide t<year>
+    sec = r["sector"].str.extract(r"(\d+)$")[0].astype(int)
+    base = pd.DataFrame({"unit_id": r["unit_id"].to_numpy(), "sector_id": sec.to_numpy(),
+                         "year": r["year"].to_numpy()})
+    nh = r["jobs_target_outside_home"].to_numpy(float)
+    long = pd.concat([base.assign(home_based_status=0, t=nh),
+                      base.assign(home_based_status=1, t=r["jobs_target"].to_numpy(float) - nh)])
+    w = long.pivot_table(index=["unit_id"] + JOB_TARGET_KEYS, columns="year", values="t", aggfunc="first")
+    w.columns = ["t%d" % y for y in w.columns]
+    w = w.reset_index()
+    w.insert(0, "city_id", w["unit_id"].map(cid).astype(int))
+    return w
+
+
+def load_city_job_targets(job_targets, cities=None):
+    """(city -> unit, job targets [(unit_id, sector_id, home_based_status) x every year]).
+    job_targets: file path (cached) or DataFrame, one row per city, sector and home-based
+    status: city_id, unit_id, sector_id, home_based_status, t<year>; or the review layout
+    (no city_id; see city_job_targets_from_review, needs cities)."""
+    def _load(t):
+        t = pd.read_csv(t) if isinstance(t, (str, os.PathLike)) else t
+        if "city_id" not in t.columns and "jobs_target_outside_home" in t.columns:  # review layout
+            if cities is None:
+                raise ValueError("city job targets: review layout needs the cities table")
+            t = city_job_targets_from_review(t, cities)
+        return load_city_targets(t, JOB_TARGET_KEYS)
+    if not isinstance(job_targets, (str, os.PathLike)):
+        return _load(job_targets)
+    k = str(job_targets)
+    if k not in _CITY_JOB_T:
+        _CITY_JOB_T[k] = _load(job_targets)
+    return _CITY_JOB_T[k]
+
+
+def job_rebalance(jb, jg, jhb, jok, bu, bt, bcap, bok, ula, T, tol=5, rng=None):
+    """One year's job shifts, all numpy. Targets are first scaled to the placed totals of each
+    large area x group. A job moves only to a building of its own building type in the receiving
+    unit; when that unit has no room in that type, to the types where jobs of its group are found
+    (region-wide), drawn by their share. Never into a building without jobs of its home-based
+    status, never above capacity.
+
+    Jobs (one entry per job, jobs table order):
+      jb   int: row position of the job's building in the building arrays (-1 = unplaced)
+      jg   int: group position (column of T), a sector x home-based status; -1 = no target
+      jhb  int: home-based status, 0 = non-home-based, 1 = home-based
+      jok  bool: may be moved
+    Buildings (one entry per building, buildings table order):
+      bu   int: target unit position (row of T) of the building's city; -1 = in no unit
+      bt   int: building type
+      bcap int [buildings x 2]: capacity, column 0 non-home-based (job spaces), column 1
+           home-based (households)
+      bok  bool: may receive jobs
+    Target units:
+      ula  int [units]: large area of the unit; jobs move only inside a large area
+      T    float [units x groups]: job target this year
+    Settings:
+      tol  job gap of +-tol jobs or less in a unit x group is left alone
+      rng  numpy Generator; None = unseeded
+    Returns (new jb, log frame per unit x group: target, jobs before / after, shift_out,
+    shift_in, of which by fallback type)."""
+    rng = rng or np.random.default_rng()
+    U, G, B = T.shape[0], T.shape[1], len(bu)
+    jb = jb.copy()
+    pl = jb >= 0  # placed
+    ju = np.where(pl, bu[np.maximum(jb, 0)], -1)  # job unit, -1 none
+    on = (ju >= 0) & (jg >= 0)  # jobs in a target unit and group
+    jok = jok & on
+    X0 = np.zeros((U, G))
+    np.add.at(X0, (ju[on], jg[on]), 1)  # jobs by unit x group, before
+    T = np.asarray(T, float).copy()
+    for la in np.unique(ula):  # scale targets to the placed LA x group totals
+        m = ula == la
+        s = T[m].sum(0)
+        T[m] *= np.where(s > 0, X0[m].sum(0) / np.where(s > 0, s, 1), 0)
+
+    # building occupancy by home-based status, room and "has jobs" (no move into an empty building)
+    occ = np.zeros((B, 2), np.int64)
+    np.add.at(occ, (jb[pl], jhb[pl]), 1)
+    occ0 = occ.copy()
+    okb = bok & (bu >= 0)
+    free = np.where(okb[:, None], np.maximum(bcap - occ, 0), 0)  # room by status
+
+    # building types of each group, region-wide: (types, share) for the fallback
+    gt = pd.crosstab(jg[pl & (jg >= 0)], bt[jb[pl & (jg >= 0)]])
+    gtypes = {g: (r.index[r > 0].to_numpy(), (r[r > 0] / r.sum()).to_numpy()) for g, r in gt.iterrows()}
+
+    # lookups: receiving buildings by unit; movable jobs by unit x group
+    bpos = pd.Series(np.flatnonzero(okb)).groupby(bu[okb]).apply(np.asarray).to_dict()
+    jpos = {k: list(rng.permutation(v)) for k, v in
+            pd.Series(np.flatnonzero(jok)).groupby([ju[jok], jg[jok]]).apply(np.asarray).items()}
+
+    out_, in_, fb_ = np.zeros((U, G), np.int64), np.zeros((U, G), np.int64), np.zeros((U, G), np.int64)
+    for la in np.unique(ula):  # moves stay inside a large area
+        m = np.flatnonzero(ula == la)
+        for g in range(G):
+            for a, b, n in _band_flows(T[m, g], X0[m, g], tol):  # n jobs from unit i to unit j
+                i, j = m[a], m[b]
+                src = jpos.get((i, g), [])
+                if not src or n <= 0:
+                    continue
+                h = int(jhb[src[0]])  # home-based status of the group
+                E = bpos.get(j, np.array([], np.int64))
+                E = E[(free[E, h] > 0) & (occ[E, h] > 0)]  # room, and already has jobs of this status
+                if not len(E):
+                    continue
+                cand = np.array(src)  # random order
+                xs = bt[jb[cand]]  # building type of each candidate
+                room = pd.Series(free[E, h]).groupby(bt[E]).sum()  # room by type in j
+
+                # exact type: a job of type X into a type X building of j, up to the room of X
+                rk = pd.Series(np.arange(len(cand))).groupby(xs).cumcount().to_numpy()  # rank within type
+                ok = rk < room.reindex(xs).fillna(0).to_numpy()
+                take = np.flatnonzero(ok)[:n]
+                moved = []
+                for X_ in np.unique(xs[take]):
+                    c = cand[take[xs[take] == X_]]
+                    e = E[bt[E] == X_]
+                    sl = rng.permutation(np.repeat(e, free[e, h]))[:len(c)]  # random free spaces
+                    moved.append((c, sl, False))
+                    np.subtract.at(free[:, h], sl, 1)
+
+                # fallback: jobs whose type has no room in j, into types of the group, by share
+                rem = n - len(take)
+                if rem > 0 and g in gtypes:
+                    ty, sh = gtypes[g]
+                    left = np.flatnonzero(~ok)[:rem]
+                    e = E[np.isin(bt[E], ty)]
+                    e = e[free[e, h] > 0]
+                    if len(left) and len(e):
+                        sl = np.repeat(e, free[e, h])
+                        w = pd.Series(sh, index=ty).reindex(bt[sl]).to_numpy()
+                        k = min(len(left), len(sl))
+                        sl = rng.choice(sl, k, replace=False, p=w / w.sum())
+                        moved.append((cand[left[:k]], sl, True))
+                        np.subtract.at(free[:, h], sl, 1)
+
+                # move: building, occupancy, room of the buildings left, lookups, log
+                for c, sl, fb in moved:
+                    old = jb[c]
+                    jb[c] = sl
+                    np.subtract.at(occ[:, h], old, 1)
+                    np.add.at(occ[:, h], sl, 1)
+                    f = old[okb[old]]  # buildings left: room back, within capacity
+                    free[f, h] = np.maximum(bcap[f, h] - occ[f, h], 0)
+                    out_[i, g] += len(c)
+                    in_[j, g] += len(c)
+                    fb_[j, g] += len(c) if fb else 0
+                done = set(np.concatenate([c for c, _, _ in moved]).tolist()) if moved else set()
+                jpos[(i, g)] = [x for x in src if x not in done]
+
+    # guards and log
+    ju1 = np.where(jb >= 0, bu[np.maximum(jb, 0)], -1)
+    X1 = np.zeros((U, G))
+    np.add.at(X1, (ju1[on], jg[on]), 1)  # jobs by unit x group, after
+    for la in np.unique(ula):  # LA x group totals must not change
+        m = ula == la
+        if not np.array_equal(X1[m].sum(0), X0[m].sum(0)):
+            raise AssertionError('job_rebalance changed large area %s totals' % la)
+    occ1 = np.zeros((B, 2), np.int64)
+    np.add.at(occ1, (jb[jb >= 0], jhb[jb >= 0]), 1)
+    over = occ1 > np.maximum(bcap, occ0)
+    if over.any():  # no building above its capacity (or its old count)
+        raise AssertionError('job_rebalance overfilled %d buildings' % int(over.any(1).sum()))
+    if ((occ1 > 0) & (occ0 == 0)).any():  # no job into a building without jobs of its status
+        raise AssertionError('job_rebalance moved jobs into empty buildings')
+    u, g = np.meshgrid(np.arange(U), np.arange(G), indexing='ij')
+    log = pd.DataFrame({'unit': u.ravel(), 'group': g.ravel(), 'large_area_id': ula[u.ravel()],
+                        'target': T.ravel(), 'jobs_before': X0.ravel(), 'jobs_after': X1.ravel(),
+                        'shift_out': out_.ravel(), 'shift_in': in_.ravel(), 'fallback_in': fb_.ravel()})
+    return jb, log[(log.target > 0) | (log.jobs_before > 0)]
+
+
+def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5, check_tol=0.001,
+                        rng=None, large_areas=None, cities=None):
+    """City job rebalance of one year on whole tables: target check, then shifts (job_rebalance).
+    Reads only; nothing is written back. Used by the orca step models.job_rebalance and usable on
+    its own (e.g. post-processing selected years of a run).
+
+    Parameters:
+      jobs         DataFrame or orca table, index job_id (int); one row per job
+                     building_id        int    building of the job (-1 = unplaced, not moved)
+                     sector_id          int    employment sector
+                     home_based_status  int    0 = non-home-based, 1 = home-based
+      buildings    DataFrame or orca table, index building_id (int); one row per building
+                     city_id                   int    city of the building (targets are by city)
+                     building_type_id          int    a job moves to its own type (see job_rebalance)
+                     job_spaces                int    non-home-based job capacity
+                     residential_units         int    with vacant_residential_units: households,
+                     vacant_residential_units  int    the home-based job capacity
+                     sp_filter                 int    < 0 = its jobs never move, takes no job
+                     large_area_id             int    optional; missing: the unit_id prefix
+      year         int    year to rebalance; must lie within the target years (filled yearly)
+      job_targets  str or DataFrame   CSV path or frame, one row per city, sector and home-based
+                                      status: city_id (int), unit_id (str; optional, missing =
+                                      one unit per city), sector_id (int), home_based_status
+                                      (int), t<year> (float); or the review layout (see
+                                      city_job_targets_from_review; needs cities)
+      controls     Series or None     large-area job control, index (large_area_id, sector_id,
+                                      home_based_status), float; None = no target check. Checked
+                                      only in the years of the target file (the filled years
+                                      are straight lines; the moves are the same either way, the
+                                      targets are scaled to the placed jobs)
+      tol          float   job gap of +-tol jobs or less in a unit x group is left alone (default 5)
+      check_tol    float   share; target sum vs control off by more: the targets scaled (0.001)
+      rng          numpy Generator or None   random draws; None = get_rng("job_rebalance", year)
+      large_areas  list of int or None   large areas rebalanced; other large areas: no check, no
+                                         move, their targets ignored. None = all in the targets
+      cities       DataFrame or None   index city_id; large_area_id, city_name: only for the
+                                       review layout of job_targets
+
+    Returns dict:
+      building_id  Series (int)    new building_id of every job, index job_id
+      moved        Index (int)     job_ids that moved
+      log          DataFrame       per unit x sector x home-based status (index unit_id, sector_id,
+                                   home_based_status): large_area_id, target, jobs_before,
+                                   jobs_after, shift_out, shift_in, fallback_in (moved in to
+                                   another building type)
+      check        DataFrame       target check: year, large_area_id, sector_id, home_based_status,
+                                   target, control, gap (share), scaled (bool)
+      warnings     list of str     messages for the large area x sector x status scaled
+      summary      str             one-line summary (jobs moved, errors before / after)"""
+    t0 = time.time()  # timer
+    cu, T = load_city_job_targets(job_targets, cities)  # city -> unit, targets [(unit, sector, hb) x year]
+    if year not in T.columns:  # no target this year
+        raise ValueError("city job targets: no target for %d" % year)
+    if year not in T.attrs.get("given", [year]):  # filled year: no check (straight line vs controls)
+        controls = None
+    b = _table_cols(buildings, ["city_id", "building_type_id", "job_spaces", "residential_units",
+                                "vacant_residential_units", "sp_filter"], opt=["large_area_id"])
+    j = _table_cols(jobs, ["building_id", "sector_id", "home_based_status"])
+    units = T.index.get_level_values("unit_id").unique()
+    ula = _unit_la(b, cu, units, drop_empty=True)  # unit -> LA; units with no buildings left out
+
+    # only the units of the large areas rebalanced; the others keep what the model gives them
+    if large_areas is not None:
+        ula = ula[ula.isin([int(x) for x in large_areas])]
+    units = ula.index
+    T = T[T.index.get_level_values("unit_id").isin(units)]
+    cu = cu[cu.isin(units)]
+    if controls is not None:  # controls of those large areas only
+        controls = controls[controls.index.get_level_values(0).isin(ula.unique())]
+
+    # targets vs controls: scale the unit targets of a large area x sector x status when off
+    t = T[year]
+    grp = pd.Series(list(zip(ula.reindex(t.index.get_level_values(0)).to_numpy(),
+                             t.index.get_level_values(1), t.index.get_level_values(2))), index=t.index)
+    rows = []
+    if controls is not None:
+        t, r = scale_targets_to_controls(t, grp, controls, check_tol)
+        rows = [g + x[1:] for x in r for g in (tuple(x[0]),)]
+    rows = pd.DataFrame(rows, columns=["large_area_id"] + JOB_TARGET_KEYS + ["target", "control",
+                                                                            "gap", "scaled"])
+    rows.insert(0, "year", year)
+    warn = ["!!! [city job targets] WARNING %d large area %s sector %s home_based %s: targets sum "
+            "%.0f vs control %.0f (%+.2f%%), targets scaled to the control"
+            % (year, r.large_area_id, r.sector_id, r.home_based_status, r.target, r.control, 100 * r.gap)
+            for r in rows[rows.scaled].itertuples()]
+
+    # targets as units x groups (group = sector x home-based status)
+    W = t.unstack(JOB_TARGET_KEYS).reindex(units).fillna(0.0)
+    groups = W.columns  # (sector_id, home_based_status)
+    gpos = pd.Series(np.arange(len(groups)), index=groups)
+
+    # arrays by building position (b*) and job position (j*)
+    upos = pd.Series(np.arange(len(units)), index=units)  # unit id -> position
+    bu = b["city_id"].map(cu).map(upos).fillna(-1).to_numpy(np.int64)  # building unit, -1 none
+    bt = b["building_type_id"].to_numpy(np.int64)
+    hhs = (b["residential_units"].fillna(0) - b["vacant_residential_units"].fillna(0)).clip(lower=0)
+    bcap = np.column_stack([b["job_spaces"].fillna(0).to_numpy(np.int64),  # non-home-based capacity
+                            hhs.round().to_numpy(np.int64)])  # home-based capacity: households
+    bok = (b["sp_filter"].fillna(-1) >= 0).to_numpy()  # may receive / give
+    jb = b.index.get_indexer(j["building_id"].to_numpy())  # job building position, -1 unplaced
+    sec = j["sector_id"].astype(np.int64).to_numpy()
+    jhb = j["home_based_status"].astype(np.int64).clip(0, 1).to_numpy()
+    jg = pd.MultiIndex.from_arrays([sec, jhb]).map(gpos.to_dict().get).to_numpy(dtype=float)
+    jg = np.nan_to_num(jg, nan=-1).astype(np.int64)  # group position, -1 no target
+    jok = (jb >= 0) & bok[np.maximum(jb, 0)]  # placed, building may give
+
+    # rebalance
+    nb, log = job_rebalance(jb, jg, jhb, jok, bu, bt, bcap, bok, ula.to_numpy(), W.to_numpy(),
+                            tol=tol, rng=rng if rng is not None else get_rng("job_rebalance", year))
+
+    # results by id
+    ch = np.flatnonzero(nb != jb)  # moved jobs
+    bid = j["building_id"].copy()
+    bid.iloc[ch] = b.index.to_numpy()[nb[ch]].astype(bid.dtype)  # jobs dtype (e.g. int32 in run h5)
+    gi = groups[log.pop("group").to_numpy()]
+    log.index = pd.MultiIndex.from_arrays([units[log.pop("unit").to_numpy()],
+                                           gi.get_level_values(0), gi.get_level_values(1)],
+                                          names=["unit_id"] + JOB_TARGET_KEYS)
+    e = lambda c: (log[c] - log.target).abs().sum() / max(log.target.sum(), 1)  # error share
+    msg = ("[job_rebalance] %d: %d jobs moved (%d to another building type) | job error %.2f%% -> "
+           "%.2f%% | %.1fs" % (year, len(ch), int(log.fallback_in.sum()), 100 * e("jobs_before"),
+                               100 * e("jobs_after"), time.time() - t0))
+    return {"building_id": bid, "moved": j.index[ch], "log": log, "check": rows,
             "warnings": warn, "summary": msg}
