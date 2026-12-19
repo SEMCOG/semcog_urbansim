@@ -45,7 +45,8 @@ orca.add_injectable('allow_total_pop_fallback', False)
 # households matching no control category: warn (False) or raise (True)
 orca.add_injectable('require_full_control_coverage', False)
 # city HH + HH pop rebalance after HLCM: target check vs controls + household shifts/swaps
-HH_POP_REBALANCE = False
+# On only on branch hh-pop-rebalance-1219, for the one-time run that must match the city targets; keep False elsewhere.
+HH_POP_REBALANCE = True
 orca.add_injectable('hh_pop_rebalance', HH_POP_REBALANCE)
 orca.add_injectable('city_hh_targets_path', input_paths.CITY_HH_TARGETS_CSV)
 orca.add_injectable('city_hh_pop_targets_path', input_paths.CITY_HH_POP_TARGETS_CSV)
