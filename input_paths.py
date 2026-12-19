@@ -40,8 +40,8 @@ def _p(*candidates):
 # Core run inputs (required for a forecast run)
 # ---------------------------------------------------------------------------
 BASE_HDF = _p(
-    f"{_LOCAL}/main_121426.h5",
-    "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_121426.h5",
+    f"{_LOCAL}/main_121826.h5",
+    "/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_121826.h5",
 )
 # Test base HDF: SEMCOG_BASE_HDF replaces BASE_HDF. It must exist; there is no
 # fallback to the default, so a test never runs on the wrong base year silently.
@@ -60,8 +60,8 @@ ELCM_MODEL_DIR = _p(
     f"{_LOCAL}/models/elcm_models_26Nov09",
 )
 REPM_MODEL_DIR = _p(
-    "/mnt/hgfs/urbansim/RDF2055/model_inputs/estimation/repm_mcdval_1109",
     f"{_LOCAL}/models/repm_mcdval_1109",
+    "/mnt/hgfs/urbansim/RDF2055/model_inputs/estimation/repm_mcdval_1109",
 )
 
 
@@ -113,14 +113,16 @@ PARCEL_TO_LEGIS_CSV = _p(
     "data/parcel_to_legis.csv",
 )
 
-# Rebalance targets (HH, HH pop, jobs): on the share only, not in git. Read once at start by
+# Rebalance targets (HH, HH pop, jobs): local copies in configs (branch hh-pop-rebalance-1219; was
+# the share folder /mnt/hgfs/urbansim/RDF2055/reviews/city_targets/for_model). Read once at start by
 # simulation_2055.py and kept in memory for the run (orca injectables city_hh_targets,
 # city_hh_pop_targets, city_job_targets); no read after that. Only the rebalance steps use them
 # (the HLCM city feedback keeps its own file in configs, models.hlcm.calibration).
-#   HH, HH pop: city_id, unit_id, t<year> (hh_pop_rebalance)
+#   HH, HH pop: city_id, unit_id, t<year> (hh_pop_rebalance); 2026-12-19 reviewer targets
+#     (forecast_controls/outputs/LAcontrols_targets_12192026), Detroit = one unit 5-5
 #   jobs: city_id, sector_id, home_based_status, t<year> (unit_id optional), or the review
-#   layout (job_rebalance)
-CITY_TARGETS_DIR = "/mnt/hgfs/urbansim/RDF2055/reviews/city_targets/for_model"
+#   layout (job_rebalance); reviewer exports for Macomb, Monroe, Washtenaw (2026-12-18/19)
+CITY_TARGETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
 CITY_HH_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_hh_targets.csv"
 CITY_HH_POP_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_hh_pop_targets.csv"
 CITY_JOB_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_job_targets.csv"
@@ -203,8 +205,8 @@ def use_local_cache():
 # A full SHA-256 pass over large HDFs is intentionally a preflight operation.
 MIRROR_PAIRS = {
     "base HDF": (
-        f"{_LOCAL}/main_121426.h5",
-        ["/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_121426.h5"],
+        f"{_LOCAL}/main_121826.h5",
+        ["/mnt/hgfs/urbansim/RDF2055/model_inputs/base_hdf/main_121826.h5"],
     ),
     "accessibility HDF": (
         f"{_LOCAL}/access_indicators.h5",

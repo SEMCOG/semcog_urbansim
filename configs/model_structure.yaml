@@ -57,8 +57,9 @@ models:
             # csv in configs (city_id, unit_id, t<year>); beta = placement response to the factor;
             # drift inside +-tolerance x households is left to the model; empty targets = off.
             # hlcm_city_targets.csv: 290 target units, t2025-t2055, from the reviewer's MCD targets of
-            # 2026-12-13 (every city, township and village; Detroit by neighborhood at the current shares);
-            # each path moved to the base-year households, filled yearly and scaled to the large-area controls.
+            # 2026-12-19 (Run5211_HH_HHpop_Targets_New_LAcontrols.xlsx; every city, township and village;
+            # Detroit by neighborhood at the run5211 target shares); each path moved to the base-year
+            # households, filled yearly and scaled to the large-area controls (LAcontrols_targets_12192026).
             city_target_feedback:
                 targets: hlcm_city_targets.csv
                 beta: 0.65
