@@ -1989,7 +1989,8 @@ def job_rebalance(jb, jg, jhb, jok, bu, bt, bcap, bok, ula, T, tol=5, rng=None):
 
 
 def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5, check_tol=0.001,
-                        rng=None, large_areas=None, cities=None, hb_per_unit=2, open_btypes=()):
+                        rng=None, large_areas=None, cities=None, hb_per_unit=2, open_btypes=(),
+                        closed_buildings=()):
     """City job rebalance of one year on whole tables: target check, then shifts (job_rebalance).
     Reads only; nothing is written back. Used by the orca step models.job_rebalance and usable on
     its own (e.g. post-processing selected years of a run).
@@ -2030,6 +2031,8 @@ def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5
       hb_per_unit  int     home-based jobs an occupied housing unit can hold (default 2)
       open_btypes  list of int   building types whose sp_filter is ignored here: their jobs
                                  move and they take jobs (e.g. assumptions.PROTECTED_BTYPES)
+      closed_buildings  list of int   building_ids closed in any case (no job moves out or in),
+                                 e.g. buildings with known jobs from refiner records
 
     Returns dict:
       building_id  Series (int)    new building_id of every job, index job_id
@@ -2093,6 +2096,7 @@ def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5
                             hb_per_unit * hhs.round().to_numpy(np.int64)])  # home-based: per household
     # may receive / give: sp_filter >= 0, or a type opened for this step (protected types)
     bok = ((b["sp_filter"].fillna(-1) >= 0) | b["building_type_id"].isin(list(open_btypes))).to_numpy()
+    bok = bok & ~b.index.isin(list(closed_buildings))  # closed in any case (refiner job buildings)
     jb = b.index.get_indexer(j["building_id"].to_numpy())  # job building position, -1 unplaced
     sec = j["sector_id"].astype(np.int64).to_numpy()
     jhb = j["home_based_status"].astype(np.int64).clip(0, 1).to_numpy()

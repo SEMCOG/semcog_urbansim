@@ -49,6 +49,9 @@ def world(types=((21, 22), (21, 22), (21, 22)), seed=0):
     return j, b
 
 
+RF_EMPTY = pd.DataFrame(columns=['agents', 'location_expression', 'amount', 'year', 'action'])
+
+
 def counts(j, b):
     c = j.building_id.map(b.city_id)
     return j.groupby([c, j.sector_id, j.home_based_status]).size()
@@ -137,6 +140,37 @@ def t_protected_btypes_open():
     assert (b.building_type_id[j.building_id[r['moved']]] == 95).all()  # only from the open type
 
 
+def t_closed_buildings():
+    """closed_buildings (refiner job buildings): no job moves out or in, even for an open type."""
+    j, b = world()
+    p = (b.city_id == 11) & (b.building_type_id == 22)
+    b.loc[p, ['building_type_id', 'sp_filter']] = [95, -1]  # protected type, opened below
+    t = targets(j, b, {(11, 1, 0): -10, (13, 1, 0): 10})
+    r = run(j, b, t, open_btypes=[95], closed_buildings=b.index[p].tolist())
+    assert not b.loc[j.building_id[r['moved']], 'building_type_id'].eq(95).any()  # none from the closed ones
+    assert not r['building_id'][r['moved']].isin(b.index[p]).any()  # none into them
+    r = run(j, b, t, open_btypes=[95], closed_buildings=b.index[b.city_id == 11].tolist())
+    assert len(r['moved']) == 0  # whole source city closed: nothing moves
+
+
+def t_step_refiner_buildings_closed():
+    """the orca step closes the buildings named in refiner job records (switch on by default)."""
+    j, b = world()
+    t = targets(j, b, {(11, 1, 0): -10, (13, 1, 0): 10})
+    n = counts(j, b).groupby(level=[1, 2]).sum()
+    ct = pd.DataFrame({'large_area_id': 5, 'total_number_of_jobs': n.to_numpy()},
+                      index=pd.MultiIndex.from_tuples([(2030,) + k for k in n.index],
+                                                      names=['year', 'sector_id', 'home_based_status']))
+    src = b.index[b.city_id == 11]
+    rf = pd.DataFrame({'agents': 'jobs', 'location_expression': [f'building_id=={i}' for i in src],
+                       'amount': 1, 'year': 2027, 'action': 'Add'})
+    cfg = {'large_areas': [5], 'tolerance': 5, 'check_tolerance': 0.001}
+    out, _, _ = _step(j, b, t, ct, cfg, rf=rf)
+    assert (out.building_id == j.building_id).all()  # city 11 closed: no job moved
+    out, _, _ = _step(j, b, t, ct, dict(cfg, keep_refiner_job_buildings=False), rf=rf)
+    assert (out.building_id != j.building_id).sum() == 10  # switch off: the 10 jobs move
+
+
 def t_tolerance_5_jobs():
     j, b = world()
     r = run(j, b, targets(j, b, {(11, 1, 0): -5, (13, 1, 0): 5}))
@@ -186,7 +220,7 @@ def two_la_world():
     return pd.concat([j5, j6]), pd.concat([b5, b6])
 
 
-def _step(j, b, tgt, ct, cfg):
+def _step(j, b, tgt, ct, cfg, rf=None):
     """Run models.job_rebalance_step (orca) on these tables; returns (jobs after, output dir files)."""
     import orca
     mod = ast.parse(open(os.path.join(ROOT, 'models.py')).read())
@@ -197,6 +231,7 @@ def _step(j, b, tgt, ct, cfg):
         orca.add_table('jobs', j.copy())
         orca.add_table('buildings', b)
         orca.add_table('annual_employment_control_totals', ct)
+        orca.add_table('refiner_events', RF_EMPTY if rf is None else rf)
         orca.add_injectable('year', lambda iter_var: iter_var)
         orca.add_injectable('data_out_dir', tmp)
         orca.add_injectable('random_seed', 1)
@@ -296,6 +331,7 @@ def t_orca_step():
         orca.add_table('jobs', j.copy())
         orca.add_table('buildings', b)
         orca.add_table('annual_employment_control_totals', ct)
+        orca.add_table('refiner_events', RF_EMPTY)
         orca.add_injectable('year', lambda iter_var: iter_var)
         orca.add_injectable('data_out_dir', tmp)
         orca.add_injectable('random_seed', 1)
@@ -325,7 +361,7 @@ def t_orca_step():
 
 def main():
     tests = [t_shift_closes_gap_same_type, t_fallback_types_of_sector, t_capacity_and_no_empty_buildings,
-             t_home_based_capacity, t_protected_btypes_open, t_tolerance_5_jobs, t_controls_and_table_inputs,
+             t_home_based_capacity, t_protected_btypes_open, t_closed_buildings, t_step_refiner_buildings_closed, t_tolerance_5_jobs, t_controls_and_table_inputs,
              t_review_layout_and_large_areas, t_only_selected_large_areas, t_orca_step]
     fails = 0
     for t in tests:

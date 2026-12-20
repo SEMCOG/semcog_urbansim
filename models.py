@@ -361,7 +361,7 @@ def _city_job_dir():
 
 
 @orca.step("job_rebalance")
-def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals):
+def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals, refiner_events):
     # after ELCM + job scaling: unit job targets by sector x home-based status checked against the
     # large-area controls (scaled with a warning when off), then job shifts between target units
     # of a large area. The work is utils.rebalance_city_jobs; this step feeds it and writes back.
@@ -369,6 +369,14 @@ def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals):
     ct = annual_employment_control_totals.to_frame(["large_area_id", "total_number_of_jobs"]).reset_index()
     ct = ct[ct.year == year].astype({"large_area_id": int, "sector_id": int, "home_based_status": int})
     c = ct.groupby(["large_area_id"] + utils.JOB_TARGET_KEYS)["total_number_of_jobs"].sum()  # LA control
+    closed = []  # buildings with known jobs (refiner job records, any year): their jobs stay
+    if cfg.get("keep_refiner_job_buildings", True):
+        rf = refiner_events.to_frame()
+        bq = buildings.to_frame([c for c in ["event_id"] if c in buildings.columns])  # index building_id
+        for expr in rf.loc[rf.agents == "jobs", "location_expression"].unique():
+            closed.extend(bq.query(expr).index.tolist())
+        closed = sorted(set(closed))
+        print("[job_rebalance closed] %d: %d refiner job buildings closed" % (year, len(closed)), flush=True)
     r = utils.rebalance_city_jobs(  # check + rebalance on the orca tables, read only
         jobs, buildings, year, orca.get_injectable("city_job_targets"), controls=c,  # in memory
         large_areas=cfg.get("large_areas"),  # large areas rebalanced; others pass through
@@ -377,6 +385,7 @@ def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals):
         hb_per_unit=int(cfg.get("home_based_per_unit", 2)),  # home-based jobs per occupied unit
         # protected building types (sp_filter -1 for the LCMs/demolition): open to this step
         open_btypes=list(assumptions.PROTECTED_BTYPES) if cfg.get("move_protected_btypes", True) else [],
+        closed_buildings=closed,  # refiner job buildings: closed even when their type is open
         rng=utils.get_rng("job_rebalance", year))
     f = os.path.join(_city_job_dir(), "target_check.csv")
     r["check"].to_csv(f, mode="a", header=not os.path.exists(f), index=False)  # append check rows
