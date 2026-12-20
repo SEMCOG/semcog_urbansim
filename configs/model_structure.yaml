@@ -115,11 +115,15 @@ models:
         # simulation_2055.py, target file: input_paths.py): large_areas = large areas rebalanced
         # (others keep the model's jobs; empty = all); tolerance = job gap band left alone
         # (jobs, per unit x sector x home-based status); check_tolerance = target sum vs
-        # large-area control (share)
+        # large-area control (share); home_based_per_unit = home-based jobs an occupied housing
+        # unit can hold; move_protected_btypes = jobs in protected building types
+        # (assumptions.PROTECTED_BTYPES) move, and those buildings take jobs, in this step
         city_job_rebalance:
             large_areas: [99, 115, 161]
             tolerance: 5
             check_tolerance: 0.001
+            home_based_per_unit: 2
+            move_protected_btypes: true
         # New-building job stock (non-home-based ELCM; false = old behavior). A building
         # built after the base year is scored with the job stock of its type in its large area
         # (total occupancy, empty buildings included; sector mix), faded over decay_years; only the
