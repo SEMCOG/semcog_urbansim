@@ -1989,7 +1989,7 @@ def job_rebalance(jb, jg, jhb, jok, bu, bt, bcap, bok, ula, T, tol=5, rng=None):
 
 
 def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5, check_tol=0.001,
-                        rng=None, large_areas=None, cities=None):
+                        rng=None, large_areas=None, cities=None, hb_per_unit=2, open_btypes=()):
     """City job rebalance of one year on whole tables: target check, then shifts (job_rebalance).
     Reads only; nothing is written back. Used by the orca step models.job_rebalance and usable on
     its own (e.g. post-processing selected years of a run).
@@ -2003,9 +2003,11 @@ def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5
                      city_id                   int    city of the building (targets are by city)
                      building_type_id          int    a job moves to its own type (see job_rebalance)
                      job_spaces                int    non-home-based job capacity
-                     residential_units         int    with vacant_residential_units: households,
-                     vacant_residential_units  int    the home-based job capacity
+                     residential_units         int    with vacant_residential_units: households
+                     vacant_residential_units  int    (occupied units); x hb_per_unit = the
+                                                      home-based job capacity
                      sp_filter                 int    < 0 = its jobs never move, takes no job
+                                                      (except the types in open_btypes)
                      large_area_id             int    optional; missing: the unit_id prefix
       year         int    year to rebalance; must lie within the target years (filled yearly)
       job_targets  str or DataFrame   CSV path or frame, one row per city, sector and home-based
@@ -2025,6 +2027,9 @@ def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5
                                          move, their targets ignored. None = all in the targets
       cities       DataFrame or None   index city_id; large_area_id, city_name: only for the
                                        review layout of job_targets
+      hb_per_unit  int     home-based jobs an occupied housing unit can hold (default 2)
+      open_btypes  list of int   building types whose sp_filter is ignored here: their jobs
+                                 move and they take jobs (e.g. assumptions.PROTECTED_BTYPES)
 
     Returns dict:
       building_id  Series (int)    new building_id of every job, index job_id
@@ -2085,8 +2090,9 @@ def rebalance_city_jobs(jobs, buildings, year, job_targets, controls=None, tol=5
     bt = b["building_type_id"].to_numpy(np.int64)
     hhs = (b["residential_units"].fillna(0) - b["vacant_residential_units"].fillna(0)).clip(lower=0)
     bcap = np.column_stack([b["job_spaces"].fillna(0).to_numpy(np.int64),  # non-home-based capacity
-                            hhs.round().to_numpy(np.int64)])  # home-based capacity: households
-    bok = (b["sp_filter"].fillna(-1) >= 0).to_numpy()  # may receive / give
+                            hb_per_unit * hhs.round().to_numpy(np.int64)])  # home-based: per household
+    # may receive / give: sp_filter >= 0, or a type opened for this step (protected types)
+    bok = ((b["sp_filter"].fillna(-1) >= 0) | b["building_type_id"].isin(list(open_btypes))).to_numpy()
     jb = b.index.get_indexer(j["building_id"].to_numpy())  # job building position, -1 unplaced
     sec = j["sector_id"].astype(np.int64).to_numpy()
     jhb = j["home_based_status"].astype(np.int64).clip(0, 1).to_numpy()

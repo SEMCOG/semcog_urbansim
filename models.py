@@ -365,7 +365,7 @@ def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals):
     # after ELCM + job scaling: unit job targets by sector x home-based status checked against the
     # large-area controls (scaled with a warning when off), then job shifts between target units
     # of a large area. The work is utils.rebalance_city_jobs; this step feeds it and writes back.
-    cfg = model_configs['elcm'].get('city_job_rebalance') or {}  # settings: large_areas, tolerance, check_tolerance
+    cfg = model_configs['elcm'].get('city_job_rebalance') or {}  # settings (model_structure.yaml)
     ct = annual_employment_control_totals.to_frame(["large_area_id", "total_number_of_jobs"]).reset_index()
     ct = ct[ct.year == year].astype({"large_area_id": int, "sector_id": int, "home_based_status": int})
     c = ct.groupby(["large_area_id"] + utils.JOB_TARGET_KEYS)["total_number_of_jobs"].sum()  # LA control
@@ -374,6 +374,9 @@ def job_rebalance_step(year, jobs, buildings, annual_employment_control_totals):
         large_areas=cfg.get("large_areas"),  # large areas rebalanced; others pass through
         tol=float(cfg.get("tolerance", 5)),  # job gap band left alone, jobs
         check_tol=float(cfg.get("check_tolerance", 0.001)),  # target sum vs control
+        hb_per_unit=int(cfg.get("home_based_per_unit", 2)),  # home-based jobs per occupied unit
+        # protected building types (sp_filter -1 for the LCMs/demolition): open to this step
+        open_btypes=list(assumptions.PROTECTED_BTYPES) if cfg.get("move_protected_btypes", True) else [],
         rng=utils.get_rng("job_rebalance", year))
     f = os.path.join(_city_job_dir(), "target_check.csv")
     r["check"].to_csv(f, mode="a", header=not os.path.exists(f), index=False)  # append check rows

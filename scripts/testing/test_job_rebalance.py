@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import time
 
 import numpy as np
@@ -111,8 +112,29 @@ def t_home_based_capacity():
     lg = r['log']
     assert lg.loc[('5-13', 2, 1), 'shift_in'] == 8
     nb = r['building_id'][j.home_based_status == 1]
-    assert (nb.value_counts() <= 4).all()  # up to the households of the house
+    assert (nb.value_counts() <= 8).all()  # up to 2 per household of the house
     assert (b.building_type_id[r['building_id'][r['moved']]] == 81).all()
+    # 1 household per house, holding its 1 home-based job: room only with 2 per household
+    b1 = b.assign(residential_units=np.where(b.building_type_id == 81, 1, b.residential_units))
+    t = targets(j, b1, {(11, 2, 1): -8, (13, 2, 1): 8})
+    assert len(run(j, b1, t, hb_per_unit=1)['moved']) == 0
+    r = run(j, b1, t)  # default 2
+    assert r['log'].loc[('5-13', 2, 1), 'shift_in'] == 8
+    assert (r['building_id'][j.home_based_status == 1].value_counts() <= 2).all()
+
+
+def t_protected_btypes_open():
+    """Jobs in protected types (sp_filter -1) move only when their type is in open_btypes; other
+    sp_filter < 0 buildings (e.g. landmark worksites) stay closed."""
+    j, b = world()
+    p = (b.city_id == 11) & (b.building_type_id == 22)
+    b.loc[p, ['building_type_id', 'sp_filter']] = [95, -1]  # protected type
+    b.loc[(b.city_id == 11) & (b.building_type_id == 21), 'sp_filter'] = -1  # landmark, type 21
+    t = targets(j, b, {(11, 1, 0): -10, (13, 1, 0): 10})
+    assert len(run(j, b, t)['moved']) == 0  # all closed
+    r = run(j, b, t, open_btypes=[95])
+    assert len(r['moved']) == 10 and r['log'].loc[('5-11', 1, 0), 'shift_out'] == 10
+    assert (b.building_type_id[j.building_id[r['moved']]] == 95).all()  # only from the open type
 
 
 def t_tolerance_5_jobs():
@@ -181,6 +203,7 @@ def _step(j, b, tgt, ct, cfg):
         orca.add_injectable('city_job_targets_path', os.path.join(tmp, 't.csv'))
         orca.add_injectable('city_job_targets', tgt)
         ns = {'orca': orca, 'np': np, 'pd': pd, 'os': os, 'shutil': shutil, 'time': time, 'utils': utils,
+              'assumptions': types.SimpleNamespace(PROTECTED_BTYPES={95: 'Parking Garage'}),
               'model_configs': {'elcm': {'city_job_rebalance': cfg}}}
         exec(compile(mod, 'models.py', 'exec'), ns)
         orca.run(['job_rebalance'], iter_vars=[2030])
@@ -280,6 +303,7 @@ def t_orca_step():
         orca.add_injectable('city_job_targets', utils.read_city_targets(os.path.join(tmp, 't.csv')))
         os.remove(os.path.join(tmp, 't.csv'))  # in memory only: the step must not read files
         ns = {'orca': orca, 'np': np, 'pd': pd, 'os': os, 'shutil': shutil, 'time': time, 'utils': utils,
+              'assumptions': types.SimpleNamespace(PROTECTED_BTYPES={95: 'Parking Garage'}),
               'model_configs': {'elcm': {'city_job_rebalance': {
                   'large_areas': [5], 'tolerance': 5, 'check_tolerance': 0.001}}}}
         exec(compile(mod, 'models.py', 'exec'), ns)
@@ -301,7 +325,7 @@ def t_orca_step():
 
 def main():
     tests = [t_shift_closes_gap_same_type, t_fallback_types_of_sector, t_capacity_and_no_empty_buildings,
-             t_home_based_capacity, t_tolerance_5_jobs, t_controls_and_table_inputs,
+             t_home_based_capacity, t_protected_btypes_open, t_tolerance_5_jobs, t_controls_and_table_inputs,
              t_review_layout_and_large_areas, t_only_selected_large_areas, t_orca_step]
     fails = 0
     for t in tests:
