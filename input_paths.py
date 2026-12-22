@@ -113,8 +113,9 @@ PARCEL_TO_LEGIS_CSV = _p(
     "data/parcel_to_legis.csv",
 )
 
-# Rebalance targets (HH, HH pop, jobs): local copies in configs (branch hh-pop-rebalance-1219; was
-# the share folder /mnt/hgfs/urbansim/RDF2055/reviews/city_targets/for_model). Read once at start by
+# Rebalance targets (HH, HH pop, jobs): not in git (draft reviewer targets). Local folder
+# rebalance_targets_12192026 under the local inputs (SEMCOG_INPUT_DIR), or SEMCOG_CITY_TARGETS_DIR
+# (was the share folder /mnt/hgfs/urbansim/RDF2055/reviews/city_targets/for_model). Read once at start by
 # simulation_2055.py and kept in memory for the run (orca injectables city_hh_targets,
 # city_hh_pop_targets, city_job_targets); no read after that. Only the rebalance steps use them
 # (the HLCM city feedback keeps its own file in configs, models.hlcm.calibration).
@@ -122,7 +123,7 @@ PARCEL_TO_LEGIS_CSV = _p(
 #     (forecast_controls/outputs/LAcontrols_targets_12192026), Detroit = one unit 5-5
 #   jobs: city_id, sector_id, home_based_status, t<year> (unit_id optional), or the review
 #   layout (job_rebalance); reviewer exports for Macomb, Monroe, Washtenaw (2026-12-18/19)
-CITY_TARGETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
+CITY_TARGETS_DIR = os.environ.get("SEMCOG_CITY_TARGETS_DIR", f"{_LOCAL}/rebalance_targets_12192026")
 CITY_HH_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_hh_targets.csv"
 CITY_HH_POP_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_hh_pop_targets.csv"
 CITY_JOB_TARGETS_CSV = f"{CITY_TARGETS_DIR}/city_job_targets.csv"
